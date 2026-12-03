@@ -55,7 +55,36 @@ docker compose logs --tail=100 app proxy backup
 
 若本机 Compose 以独立命令安装，将 `docker compose` 换为 `docker-compose`。Caddy 在域名可达、80/443 正常开放时自动申请 HTTPS 证书。访问 `https://你的域名` 完成首次管理员设置，然后创建经办人账号。
 
+构建时若 Debian 或 PyPI 官方源过慢，可先换镜像源手动构建镜像再启动。不带参数时仍使用官方源。
+
+```bash
+docker build --build-arg APT_MIRROR=mirrors.aliyun.com \
+    --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+    -t patent-desk-server:local .
+docker compose up -d --no-build
+```
+
 应用容器使用非 root 用户。代码、数据库、附件、证书和备份分别管理；重建镜像不会清空数据卷。**不要使用 `docker compose down -v`，该命令会删除数据卷。**
+
+### 复用已有的反向代理（不启动随附的 Caddy）
+
+机器上已有 Caddy、Nginx 等负责 HTTPS，或 80/443 端口不可用（例如家宽线路）时，不启动随附的 `proxy` 服务，由已有代理把请求转发给应用。仓库里的 `compose.behind-proxy.yaml` 用于这种场景：应用只发布到本机回环地址，数据放在指定目录而不是命名卷。
+
+```bash
+sudo mkdir -p /srv/patent-desk/data /srv/patent-desk/backups
+sudo chown -R 10001:10001 /srv/patent-desk
+```
+
+在 `.env` 中追加（`DOMAIN` 和 `PATENT_DESK_SECRET` 仍然必须设置）：
+
+```dotenv
+COMPOSE_FILE=compose.yaml:compose.behind-proxy.yaml
+PATENT_DESK_PORT=8766
+PATENT_DESK_DATA_DIR=/srv/patent-desk/data
+PATENT_DESK_BACKUP_DIR=/srv/patent-desk/backups
+```
+
+之后照常执行 `docker compose config --quiet` 和 `docker compose up -d`。两个目录必须事先建好并归容器用户（uid 10001）所有，否则应用无法写入；宿主机上的普通账号因此不能直接读取其中的文件，需要时用 `sudo` 或 `docker compose cp`。已有代理把请求转发到 `127.0.0.1:8766`，保留原始 `Host` 头并传入 `X-Forwarded-For`、`X-Forwarded-Proto`，请求体上限设为 50MB。**不要把这个端口直接暴露到公网**：此模式下应用信任一跳 `X-Forwarded-*` 请求头。
 
 ## 三、存储与部署约束
 
@@ -82,6 +111,7 @@ docker compose logs --tail=100 app proxy backup
 | `PATENT_DESK_TRUST_PROXY=1` | 信任一层代理提供的客户端 IP 和 HTTPS 协议，仅可用于私有代理网络 |
 | `PATENT_DESK_BIND` | Gunicorn 监听地址，默认 `127.0.0.1:8000` |
 | `PATENT_DESK_PREVIEW_FONT` | 可选的中文字体路径 |
+| `PATENT_DESK_PREVIEW_MEMORY_MB` | 单次预览转换子进程的地址空间上限（MiB），默认 1536；LibreOffice 需要更多地址空间时调大 |
 | `PATENT_DESK_BACKUPS` | 自动备份目录，容器内为 `/backups` |
 | `PATENT_DESK_BACKUP_KEEP` | 自动保留最近备份数，默认 14 |
 
@@ -94,6 +124,8 @@ docker compose logs --tail=100 app proxy backup
 支持 PDF、PNG/JPEG 等常见图片、UTF-8/GB18030 文本。部署镜像含 LibreOffice，可将 Word、Excel、PowerPoint 及部分 OpenDocument 文件转换后预览。文件在独立子进程和临时目录中处理，限制转换时间、页数和图像尺寸；不支持、加密或损坏文件拒绝预览。
 
 浏览器收到带当前账号水印的分页 PNG，不会收到原始 PDF 或 Office 文件。源文件不会放到静态目录。在线阅读仍无法阻止截图、保存渲染图片或人工抄录，不属于 DRM。转换后的版式可能与原始 Office 软件存在差异。
+
+转换子进程默认把地址空间上限设为 1536 MiB。若 Office 文件一律提示无法预览，而手动执行 `soffice --headless --convert-to pdf` 能成功，通常是本机 LibreOffice 需要的地址空间超过该值（实测官方 26.8 构建转换很小的文档也超过 6 GiB），可调大 `PATENT_DESK_PREVIEW_MEMORY_MB`（例如 16384）。该值只限制虚拟地址空间，不等于实际内存占用；转换时间、页数和图像尺寸的限制不变。
 
 ## 六、备份与恢复
 

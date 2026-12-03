@@ -1,1 +1,11 @@
 .team-main{max-width:1400px;margin:2rem auto;padding:0 24px}.team-auth{max-width:480px;margin:5vh auto}.team-auth form{display:grid;gap:16px}.team-auth input:not([type=checkbox]){width:100%}.team-error{color:#a51b1b}.team-banner{padding:14px 24px;background:#f0f3f6;border-bottom:1px solid #cbd5df;color:#263848}.team-banner p{margin:8px 0}.team-assignment{display:flex;align-items:end;gap:12px;flex-wrap:wrap}.team-readonly-fields p{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}.team-preview-nav{display:flex;gap:24px;align-items:center;flex-wrap:wrap;margin:20px 0}.team-preview{background:#e9edf1;padding:16px;overflow:auto}.team-preview img{display:block;max-width:100%;height:auto;margin:auto;user-select:none}.team-main table{width:100%}.team-main td form{display:flex;flex-wrap:wrap;gap:12px;align-items:end}.team-main section{margin:20px 0}.team-main input,.team-main select{max-width:100%}@media(max-width:700px){.team-main{padding:0 12px;margin:1rem auto}.workspace-header{flex-wrap:wrap}.team-banner{padding:12px}.team-preview{padding:4px}.team-auth{margin:2vh auto}.team-main td{min-width:150px}}
+/* 顶栏：放不下时整体换行；右侧工具（备份、账号、界面大小）作为一组靠右，不再把用户名挤成竖排。 */
+.workspace-header{flex-wrap:wrap;row-gap:6px;padding-block:8px}
+.workspace-nav{flex-wrap:wrap;min-width:0}
+.header-tools{display:flex;flex:none;align-items:center;gap:clamp(12px,1.5vw,28px);margin-left:auto}
+.header-tools .backup-link{margin-left:0}
+/* 界面大小切换（A− / A+）：缩放整个页面，比例保存在当前浏览器的 localStorage。 */
+.ui-scale{display:inline-flex;flex:none;align-items:center;gap:4px}
+.ui-scale button{display:inline-block;margin:0;padding:5px 8px;min-height:0;border:1px solid #68879a;border-radius:6px;color:#f5fbff;background:#203b50;font-size:15px;font-weight:600;line-height:1.2;cursor:pointer}
+.ui-scale button:hover{background:#325770}
+.ui-scale [data-scale="="]{min-width:54px;font-variant-numeric:tabular-nums}

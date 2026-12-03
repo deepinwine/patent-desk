@@ -6,6 +6,8 @@
 
 管理员创建账号，主管或管理员分配负责人。支持账号停用、密码重设、操作审计、案件版本冲突提示、私有工作记录隔离、全量备份与恢复。
 
+顶栏右侧的「A− / A+」可调整界面大小（70%–130%，点中间的百分比恢复默认）。缩放比例保存在当前浏览器，不影响其他人和其他设备，也不写入服务器。
+
 macOS / Linux 本地启动：
 
 ```bash
@@ -14,7 +16,7 @@ python3.13 -m venv .venv
 .venv/bin/gunicorn --config gunicorn.conf.py wsgi:application
 ```
 
-访问 `http://127.0.0.1:8000`，使用 `server-data/.accounts/首次设置码.txt` 创建管理员。生产部署使用 Docker Compose 和 HTTPS，详见 [服务器部署说明](DEPLOYMENT.md)。不附带默认账户或业务数据。
+访问 `http://127.0.0.1:8000`，使用 `server-data/.accounts/首次设置码.txt` 创建管理员。生产部署使用 Docker Compose 和 HTTPS，详见 [服务器部署说明](DEPLOYMENT.md)；已有 Caddy、Nginx 或 80/443 不可用时，见其中的「复用已有的反向代理」。不附带默认账户或业务数据。
 
 本版保留 SQLite，适用于单实例部署；未迁移 PostgreSQL。原 `app.py` 与 Windows 启动脚本保留为旧版入口，仍是各账号独立台账，不能作为多人协作服务器使用。
 

@@ -1,0 +1,23 @@
+# 复用已有反向代理时叠加到 compose.yaml 上的配置：不启动随附的 Caddy。
+# 适用场景：机器上已有 Caddy、Nginx 等负责 HTTPS，或者 80/443 端口不可用（例如家宽线路）。
+#
+# 用法：在 .env 中设置 COMPOSE_FILE=compose.yaml:compose.behind-proxy.yaml，
+#       并按需设置下面的变量，之后照常执行 docker compose up -d。
+# 应用只发布到本机回环地址，由已有代理转发进来。不要把这个端口直接暴露到公网：
+# compose.yaml 已开启 PATENT_DESK_TRUST_PROXY=1，应用会信任一跳 X-Forwarded-* 请求头。
+services:
+  app:
+    ports:
+      - "127.0.0.1:${PATENT_DESK_PORT:-8766}:8000"
+    mem_limit: ${PATENT_DESK_MEM_LIMIT:-12g}
+    # 数据不用命名卷，放在指定的宿主机目录，方便直接查看和复制备份。
+    # 目录必须事先建好并归容器用户（uid 10001）所有，否则应用无法写入。
+    volumes: !override
+      - ${PATENT_DESK_DATA_DIR:-./server-data}:/data
+  backup:
+    volumes: !override
+      - ${PATENT_DESK_DATA_DIR:-./server-data}:/data
+      - ${PATENT_DESK_BACKUP_DIR:-./backups}:/backups
+  proxy:
+    # 随附的 Caddy 需要 80/443 端口；只有显式加上 --profile bundled-proxy 才会启动。
+    profiles: ["bundled-proxy"]

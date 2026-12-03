@@ -25,6 +25,25 @@ NON_MUTATING_POST = frozenset(('/export/selected', '/export/selected-with-files'
     '/cases/delete/confirm', '/cases/batch-edit', '/folders/choose', '/folders/remove/confirm',
     '/ledger/import/preview', '/ledger/attachment-import/preview', '/ledger/sort', '/ledger/page-size'))
 
+# Interface scale is a per-browser choice kept in localStorage; no account data is involved.
+# zoom scales the whole layout, like the browser's own zoom, because the stylesheet uses fixed pixel sizes.
+UI_SCALE_CONTROL = ('<div class="ui-scale" role="group" aria-label="界面大小">'
+                    '<button type="button" data-scale="-" title="缩小界面">A−</button>'
+                    '<button type="button" data-scale="=" title="恢复默认大小" aria-label="当前界面大小，点击恢复默认">100%</button>'
+                    '<button type="button" data-scale="+" title="放大界面">A+</button></div>')
+UI_SCALE_SCRIPT = """(function(){var K='patent-desk.scale',MIN=0.7,MAX=1.3;
+function current(){try{var v=parseFloat(localStorage.getItem(K));return v>=MIN&&v<=MAX?v:1}catch(e){return 1}}
+function apply(v){document.documentElement.style.zoom=v===1?'':String(v);
+var b=document.querySelector('.ui-scale [data-scale="="]');if(b)b.textContent=Math.round(v*100)+'%'}
+try{apply(current())}catch(e){}
+document.addEventListener('click',function(e){var t=e.target,b=t&&t.closest&&t.closest('.ui-scale [data-scale]');if(!b)return;
+var v=current(),d=b.getAttribute('data-scale');
+v=d==='-'?Math.max(MIN,Math.round((v-0.05)*100)/100):d==='+'?Math.min(MAX,Math.round((v+0.05)*100)/100):1;
+try{v===1?localStorage.removeItem(K):localStorage.setItem(K,String(v))}catch(e2){}
+apply(v)});
+document.addEventListener('DOMContentLoaded',function(){try{apply(current())}catch(e){}});
+})()"""
+
 
 def create_app(config=None):
     web = Flask(__name__, static_folder=None)
@@ -43,6 +62,9 @@ def create_app(config=None):
     if config:
         web.config.update(config)
     root = Path(web.config['DATA_ROOT']).resolve()
+    # A malformed conversion limit stops startup instead of failing every later preview.
+    from attachment_preview import memory_limit_mb
+    memory_limit_mb()
     if production and (not web.config['SECRET_KEY'] or len(web.config['SECRET_KEY']) < 32
                        or web.config['SECRET_KEY'].startswith('replace-with-')):
         raise RuntimeError('生产环境必须设置至少 32 字符的 PATENT_DESK_SECRET。')
@@ -105,7 +127,8 @@ def create_app(config=None):
 
     @web.context_processor
     def context():
-        return {'user': getattr(g, 'user', None), 'csrf': session.get('csrf', ''), 'roles': ROLES}
+        return {'user': getattr(g, 'user', None), 'csrf': session.get('csrf', ''), 'roles': ROLES,
+                'ui_scale': UI_SCALE_CONTROL, 'ui_scale_script': UI_SCALE_SCRIPT}
 
     @web.errorhandler(HTTPException)
     def http_error(error):
@@ -384,6 +407,18 @@ def adapt_page(service, user, document, private=False):
     head = soup.head
     if head:
         head.append(soup.new_tag('link', rel='stylesheet', href='/team.css'))
+        script = soup.new_tag('script')
+        script.string = UI_SCALE_SCRIPT
+        # Placed in <head> so a saved scale is applied before the first paint.
+        head.append(script)
+    header = soup.find('header', class_='workspace-header')
+    if header:
+        # Keep the right-hand tools together so a crowded header wraps them as one right-aligned group.
+        tools = soup.new_tag('div', attrs={'class': 'header-tools'})
+        for element in header.find_all(['a', 'form'], class_=['backup-link', 'account-controls']):
+            tools.append(element.extract())
+        tools.append(BeautifulSoup(UI_SCALE_CONTROL, 'html.parser'))
+        header.append(tools)
     role = user['role']
     members = {row['storage_key']: row for row in service.accounts.members()}
     versions = {}

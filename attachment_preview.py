@@ -62,11 +62,20 @@ def preview_response(service, user):
             page=page, count=result['count'], case_id=row['case_id'])
 
 
+def memory_limit_mb():
+    """Address-space cap for one conversion; newer LibreOffice builds reserve far more than distro packages."""
+    limit = int(os.environ.get('PATENT_DESK_PREVIEW_MEMORY_MB', '1536'))
+    if not 256 <= limit <= 1048576:
+        raise ValueError('PATENT_DESK_PREVIEW_MEMORY_MB out of range')
+    return limit
+
+
 def worker(job):
     if sys.platform.startswith('linux'):
         import resource
+        memory = memory_limit_mb() * 1024**2
         resource.setrlimit(resource.RLIMIT_CPU, (30, 30))
-        resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024**2, 1536 * 1024**2))
+        resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
         resource.setrlimit(resource.RLIMIT_FSIZE, (100 * 1024**2, 100 * 1024**2))
     from PIL import Image, ImageDraw, ImageFont, ImageOps
     Image.MAX_IMAGE_PIXELS = 25_000_000

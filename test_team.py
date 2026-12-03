@@ -293,6 +293,37 @@ class TeamFlowTest(unittest.TestCase):
                 self.assertEqual(result.status_code, 200, result.get_data(as_text=True) if result.status_code != 200 else '')
                 self.assertEqual(result.mimetype, 'image/png')
 
+    def test_ui_scale_control_on_pages(self):
+        pages = [(self.alice, '/'), (self.alice, f'/case?id={self.b}'), (self.admin, '/team/users'),
+                 (self.admin, '/team/audit'), (self.alice, '/literature'), (self.alice, '/team/users')]
+        for client, path in pages:
+            with self.subTest(path=path):
+                page = client.get(path).get_data(as_text=True)
+                self.assertIn('class="ui-scale"', page)
+                self.assertIn('class="header-tools"', page)
+                # A saved scale must be applied in <head>, before the page paints.
+                self.assertLess(page.index("'patent-desk.scale'"), page.index('</head>'))
+        login = self.web.test_client().get('/login').get_data(as_text=True)
+        self.assertIn('class="ui-scale"', login)
+        self.assertIn('data-scale="+"', login)
+
+    def test_preview_memory_limit_setting(self):
+        import os
+        from unittest.mock import patch
+        from attachment_preview import memory_limit_mb
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(memory_limit_mb(), 1536)
+        with patch.dict(os.environ, {'PATENT_DESK_PREVIEW_MEMORY_MB': '16384'}):
+            self.assertEqual(memory_limit_mb(), 16384)
+        for value in ('16', '16g', '-1'):
+            # A malformed limit stops startup instead of failing every later preview.
+            with self.subTest(value=value), patch.dict(os.environ, {'PATENT_DESK_PREVIEW_MEMORY_MB': value}):
+                from server import create_app
+                with self.assertRaises(ValueError):
+                    memory_limit_mb()
+                with self.assertRaises(ValueError):
+                    create_app({'TESTING': True, 'DATA_ROOT': self.root / 'bad-limit', 'SECRET_KEY': 'test-secret'})
+
     def test_unsupported_preview_never_falls_back_to_download(self):
         with legacy.connect(self.service.shared) as db:
             ident = db.execute("INSERT INTO attachments(case_id,category,name,stored,created) VALUES(?,'交底书','页面.html','unsupported', '2026-12-03')", (self.b,)).lastrowid
