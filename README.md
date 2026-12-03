@@ -1,5 +1,29 @@
 # 中文专利工作台
 
+## 多账号协作服务器版
+
+新增服务器入口 `wsgi.py`：统一案件库、管理员/主管/经办人/只读人员四种角色。经办人可在线阅读全部案件，仅编辑、下载、导出本人负责的案件；其他人的附件仅提供带账号水印的分页图片预览。
+
+管理员创建账号，主管或管理员分配负责人。支持账号停用、密码重设、操作审计、案件版本冲突提示、私有工作记录隔离、全量备份与恢复。
+
+macOS / Linux 本地启动：
+
+```bash
+python3.13 -m venv .venv
+.venv/bin/pip install -r requirements-lock.txt
+.venv/bin/gunicorn --config gunicorn.conf.py wsgi:application
+```
+
+访问 `http://127.0.0.1:8000`，使用 `server-data/.accounts/首次设置码.txt` 创建管理员。生产部署使用 Docker Compose 和 HTTPS，详见 [服务器部署说明](DEPLOYMENT.md)。不附带默认账户或业务数据。
+
+本版保留 SQLite，适用于单实例部署；未迁移 PostgreSQL。原 `app.py` 与 Windows 启动脚本保留为旧版入口，仍是各账号独立台账，不能作为多人协作服务器使用。
+
+验证命令：`python -m unittest -v test_app.py test_team.py test_runtime.py`。
+
+---
+
+## 原本地版本说明（仅适用于 app.py）
+
 Python 3.10+，SQLite，仅使用标准库，无需安装依赖、登录或联网。程序仅监听 127.0.0.1。初始台账为空；首页底部可主动载入演示案件。
 
 ## 启动

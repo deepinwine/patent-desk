@@ -1,0 +1,10 @@
+{% extends 'team_base.html' %}{% block content %}
+<section class="team-auth"><h1>{{ '首次设置管理员' if setup else '登录专利工作台' }}</h1><p>{{ '使用服务器数据目录 .accounts 中的首次设置码创建管理员。' if setup else '账号由管理员创建。登录后可阅读案件，按负责人权限办理。' }}</p>
+{% if error %}<p class="team-error" role="alert">{{ error }}</p>{% endif %}
+<form method="post"><input type="hidden" name="_csrf" value="{{ csrf }}">
+{% if setup %}<label>首次设置码<input name="setup_code" type="password" required autocomplete="off"></label>{% endif %}
+<label>账号<input name="username" required maxlength="40" autocomplete="username"></label>
+<label>密码<input name="password" type="password" required minlength="10" maxlength="256" autocomplete="{{ 'new-password' if setup else 'current-password' }}"></label>
+{% if setup %}<label>确认密码<input name="confirm_password" type="password" required minlength="10" maxlength="256" autocomplete="new-password"></label>{% endif %}
+<label><input type="checkbox" name="remember" value="1"> 保持登录 30 天</label><button>{{ '创建管理员并登录' if setup else '登录' }}</button></form></section>
+{% endblock %}

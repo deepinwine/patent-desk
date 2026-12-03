@@ -1,0 +1,62 @@
+services:
+  app:
+    build: .
+    image: patent-desk-server:local
+    restart: unless-stopped
+    environment:
+      PATENT_DESK_PRODUCTION: "1"
+      PATENT_DESK_SECRET: ${PATENT_DESK_SECRET:?请设置随机密钥}
+      PATENT_DESK_HOSTS: ${DOMAIN:?请设置域名},localhost,127.0.0.1
+      PATENT_DESK_TRUST_PROXY: "1"
+      PATENT_DESK_BIND: 0.0.0.0:8000
+      PATENT_DESK_DATA: /data
+      TZ: Asia/Shanghai
+    volumes:
+      - server_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+  proxy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?请设置域名}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+  backup:
+    image: patent-desk-server:local
+    restart: unless-stopped
+    command: ["python", "scheduled_backup.py"]
+    environment:
+      PATENT_DESK_DATA: /data
+      PATENT_DESK_BACKUPS: /backups
+      PATENT_DESK_BACKUP_KEEP: "14"
+      TZ: Asia/Shanghai
+    volumes:
+      - server_data:/data
+      - backup_data:/backups
+    depends_on:
+      app:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+volumes:
+  server_data:
+  backup_data:
+  caddy_data:
+  caddy_config:

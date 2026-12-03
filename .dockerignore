@@ -1,0 +1,14 @@
+.git
+.venv
+.runtime
+__pycache__
+data
+backups
+server-data
+.env
+.env.*
+*.sqlite3*
+*.log
+*.zip
+.DS_Store
+test-results

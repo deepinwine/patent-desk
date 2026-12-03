@@ -1,0 +1,28 @@
+name: 服务器版验证
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: 安装文档预览依赖
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libreoffice-writer libreoffice-calc fonts-wqy-zenhei
+      - name: 安装 Python 依赖
+        run: pip install -r requirements-lock.txt
+      - name: 权限、回归与生产服务测试
+        run: python -m unittest -v test_app.py test_team.py test_runtime.py
+      - name: 检查依赖与 Compose 配置
+        env:
+          DOMAIN: patent.example.com
+          PATENT_DESK_SECRET: ci-validation-value-at-least-32-characters
+        run: |
+          pip check
+          docker compose config --quiet

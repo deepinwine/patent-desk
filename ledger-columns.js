@@ -158,6 +158,7 @@
         }
     }
     function setFolderField(form, name, value) {
+        if (!form) return;
         let field = form.elements.namedItem(name);
         if (!value) {
             field?.remove();
@@ -748,7 +749,7 @@
 
         const selectAll = document.getElementById('select-all-cases');
         if (selectAll) {
-            const checks = Array.from(table.querySelectorAll('.case-checkbox'));
+            const checks = Array.from(table.querySelectorAll('.case-checkbox')).filter(check => !check.disabled);
             const counter = document.getElementById('selected-case-count');
             const actions = Array.from(document.getElementById('case-selection').elements).filter(element => element.tagName === 'BUTTON');
             function updateSelection() {
