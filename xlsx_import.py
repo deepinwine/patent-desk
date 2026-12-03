@@ -66,10 +66,11 @@ def header_name(value):
     return ''.join(unicodedata.normalize('NFKC', value).split()).casefold()
 
 
-def read_cases(content, field_labels):
+def read_cases(content, field_labels, aliases=None):
+    aliases = ALIASES if aliases is None else aliases
     headers = {}
     for key, label in field_labels.items():
-        for title in (label, *ALIASES.get(key, ())):
+        for title in (label, *aliases.get(key, ())):
             headers.setdefault(header_name(title), key)
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as workbook:

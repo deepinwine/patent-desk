@@ -32,6 +32,7 @@ if str(ROOT) not in sys.path:
 from accounts import AccountStore, REMEMBER_SECONDS, token_hash
 import personal_projects
 import personal_work
+import literature
 from weekly_excel import weekly_workbook
 from xlsx_export import COLUMNS as EXPORT_COLUMNS, XLSX_MIME, ledger_workbook
 from xlsx_import import read_cases
@@ -156,6 +157,7 @@ def init(data=None):
             application_number TEXT NOT NULL DEFAULT '', assignee TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS office_actions {OA_ACTION_SCHEMA};
         ''')
+        literature.init(db)
         db.executemany('INSERT OR IGNORE INTO ledger_groups(id,label,field) VALUES(?,?,?)',
                        [('year', '申请年份', 'year'), ('inventor', '发明人', 'inventors'),
                         ('department', '部门', 'department')])
@@ -1759,7 +1761,7 @@ def page(title, body, ledger=False, active_nav='', account=None, *, show_heading
         }})();
         </script>'''
     items = [('/', '案件总览', 'ledger'), ('/workspace', '工作空间', 'workspace'),
-             ('/oa', 'OA 管理', 'oa'), ('/personal-projects', '个人项目', 'personal-projects'),
+             ('/literature', '专利文献库', 'literature'), ('/oa', 'OA 管理', 'oa'), ('/personal-projects', '个人项目', 'personal-projects'),
              ('/personal-work', '个人工作', 'personal-work')]
     nav = ''.join(f'<a href="{url}"'+(' aria-current="page"' if key == active_nav else '')+f'>{label}</a>'
                   for url, label, key in items)
@@ -2467,7 +2469,7 @@ class Handler(BaseHTTPRequestHandler):
                         '<a href="#s0">办理节点</a><a href="#comparisons">检索对比文件</a><a href="#attachments">附件与版本</a>'
                         '<a href="#records">办理记录</a><a href="#deadline-list">期限清单</a>')
                 if not draft:
-                    body += f'<a href="#case-memo">备忘录</a><a href="/oa?case={cid}">OA 管理</a>'
+                    body += f'<a href="/literature?case_id={cid}">关联文献</a><a href="#case-memo">备忘录</a><a href="/oa?case={cid}">OA 管理</a>'
                 if is_workspace(scope):
                     back = esc(ledger_url({'management': '1'}, folder=scope.get('folder')))
                     label = '返回文件夹：'+folder['name'] if folder else '返回工作空间'
@@ -2615,6 +2617,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(self.render_page('编辑 OA 案件' if oa_case else '新建 OA 案件', oa_case_form(oa_case), active_nav='oa'))
             elif u.path == '/deadlines':
                 self.send(self.render_page('专利期限', '<p>手动登记期限，系统不推算法定期限。未完成事项按日期标记。</p>'+self.deadline_table(db), active_nav='ledger'))
+            elif u.path == '/literature/template':
+                self.send('公开号,专利名称,链接,标签\r\n'.encode('utf-8-sig'), 'text/csv; charset=utf-8', filename='专利文献导入模板.csv')
+            elif u.path == '/literature':
+                self.send(self.render_page('专利文献库', literature.page(db, q, literature.user_key(self)), active_nav='literature'))
             elif u.path == '/personal-projects':
                 self.send(self.render_page('个人项目', personal_projects.projects_page(db, q.get('edit'), q.get('new') == '1', q.get('files')),
                                            active_nav='personal-projects'))
@@ -2862,6 +2868,8 @@ class Handler(BaseHTTPRequestHandler):
                             '/folders/choose', '/folders/transfer', '/export/selected', '/export/selected-with-files',
                             '/cases/batch-edit', '/cases/batch-edit/apply'):
                     f['case_ids'] = params.get('case_ids', [])
+                if path == '/literature/batch':
+                    f['document_ids'] = params.get('document_ids', [])
             submitted = f.get('_session', '')
             if not public and (not submitted.isascii() or not hmac.compare_digest(submitted, form_token(self.session_token()))):
                 raise ValueError('登录状态已变化，请刷新页面后重试。')
@@ -2875,6 +2883,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send(self.render_page('保存失败',f'<section>{esc(message)}<p><a href="/">返回工作台</a></p></section>'),status=400)
 
     def post(self,path,f,files):
+        if path.startswith('/literature/'):
+            with connect(self.data_dir) as db:
+                literature.post(self, path, f, files, db)
+            return
         cid = int(f.get('id') or 0)
         scope = case_view(submitted_view(f))
         if path in SHARED_CASE_ACTIONS or path in ('/cases/batch-edit', '/cases/batch-edit/apply'):

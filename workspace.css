@@ -545,3 +545,15 @@ th[aria-sort="descending"] .sort-indicator::after { border-top-color: var(--acce
     .ledger-table-scroll thead th, .ledger-table-scroll thead th[data-column] { position: sticky; top: 0; z-index: 1; }
     .ledger-sidebar { padding-bottom: 2px; }
 }
+
+/* Reference library: association chips and personal reading forms. */
+.literature-card { border-top: 1px solid var(--border, #dce2e8); padding: 18px 0; }
+.literature-card h3 { margin: 0 0 8px; }
+.literature-card h3 input { width: auto; margin-right: 8px; }
+.literature-card p { margin: 8px 0; }
+.literature-card details { margin-top: 12px; }
+.literature-associations { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0; }
+.literature-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 6px; background: #edf2f7; }
+.literature-chip form { display: inline; margin: 0; padding: 0; }
+.literature-chip button { padding: 0 4px; min-height: 24px; color: #576579; background: transparent; border: 0; }
+#literature-batch { margin-bottom: 16px; }

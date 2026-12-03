@@ -327,6 +327,8 @@ def request_fields():
     for key in ('view_department', 'view_rating', 'view_assignees', 'view_status', 'view_inventor', 'view_year'):
         if key in data:
             fields[key] = tuple(data.getlist(key))
+    if 'document_ids' in data:
+        fields['document_ids'] = data.getlist('document_ids')
     return fields
 
 
