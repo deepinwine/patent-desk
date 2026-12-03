@@ -111,8 +111,135 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(self.post(self.admin, '/literature/save', publication='CN111111111A', name='bad case', case_id=99999).status_code, 400)
         self.assertNotIn('CN123456789A', self.admin.get('/literature?status=已读').get_data(as_text=True))
 
+    @staticmethod
+    def pdf_bytes(color='white'):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new('RGB', (80, 60), color).save(buf, format='PDF')
+        return buf.getvalue()
+
+    def pdf_preview(self, client=None, names=None, content=None, **fields):
+        content = content or self.pdf_bytes()
+        fields['file'] = [(io.BytesIO(content), name) for name in (names or ['CN123456789A-电池.pdf'])]
+        return self.post(client or self.admin, '/literature/pdf/preview', **fields)
+
+    @staticmethod
+    def token(response):
+        return re.search(r'name="token"[^>]*value="([^"]+)"', response.get_data(as_text=True))[1]
+
+    def test_pdf_batch_preview_confirmation_and_download(self):
+        content = self.pdf_bytes()
+        response = self.pdf_preview(names=['CN123456789A-电池.pdf', '未知文献.pdf'], content=content,
+                                    case_id=self.cid, topic='电池专题', tags='储能')
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        text = response.get_data(as_text=True)
+        self.assertIn('value="CN123456789A"', text)
+        self.assertIn('name="publication_1"', text)
+        token = self.token(response)
+        with app.connect(self.service.shared) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM literature').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM literature_pdf_pending').fetchone()[0], 2)
+        fields = dict(token=token, publication_0='CN123456789A', name_0='电池',
+                      publication_1='US123456789B2', name_1='另一文献')
+        self.assertEqual(self.post(self.alice, '/literature/pdf/commit', **fields).status_code, 400)
+        self.assertEqual(self.post(self.admin, '/literature/import/commit', token=token).status_code, 400)
+        self.assertEqual(self.post(self.admin, '/literature/pdf/commit', **fields).status_code, 303)
+        self.assertEqual(self.post(self.admin, '/literature/pdf/commit', **fields).status_code, 400)
+        with app.connect(self.service.shared) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM literature_pdf_pending').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM literature_cases').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT count(*) FROM literature_topics').fetchone()[0], 2)
+            pdfid = db.execute('SELECT id FROM literature_pdf_files LIMIT 1').fetchone()[0]
+        self.assertIn('阅读 PDF', self.admin.get(f'/literature?case_id={self.cid}').get_data(as_text=True))
+        self.assertEqual(self.reader.get(f'/literature/pdf?id={pdfid}&view=1').data, content)
+        download = self.reader.get(f'/literature/pdf?id={pdfid}')
+        self.assertEqual(download.mimetype, 'application/pdf')
+        self.assertIn('attachment', download.headers['Content-Disposition'])
+        self.assertEqual(download.data, content)
+        self.assertNotIn('Content-Disposition', self.reader.get(f'/literature/pdf?id={pdfid}&view=1').headers)
+        self.assertEqual(self.admin.get('/literature/pdf?id=missing').status_code, 400)
+        self.assertEqual(self.web.test_client().get(f'/literature/pdf?id={pdfid}').status_code, 303)
+
+    def test_pdf_attach_existing_preserves_reading_and_deduplicates_files(self):
+        doc = self.save()
+        self.post(self.admin, '/literature/reading', document_id=doc, status='已读', notes='保留笔记')
+        content = self.pdf_bytes()
+        for cid in (self.cid, self.other):
+            response = self.pdf_preview(names=['无公开号扫描件.pdf'], content=content, document_id=doc, case_id=cid)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('value="CN123456789A"', response.get_data(as_text=True))
+            token = self.token(response)
+            self.assertEqual(self.post(self.admin, '/literature/pdf/commit', token=token,
+                publication_0='CN123456789A', name_0='不覆盖原标题').status_code, 303)
+        with app.connect(self.service.shared) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM literature').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT count(*) FROM literature_pdf_files').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT count(*) FROM literature_cases').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT name FROM literature').fetchone()[0], '固态电池')
+        self.assertIn('保留笔记', self.admin.get('/literature').get_data(as_text=True))
+        other = self.pdf_preview(document_id=doc, content=self.pdf_bytes('blue'))
+        self.assertEqual(self.post(self.admin, '/literature/pdf/commit', token=self.token(other),
+            publication_0='US999999999B2', name_0='不允许更换目标').status_code, 400)
+        self.assertEqual(self.post(self.admin, '/literature/pdf/commit', token=self.token(other),
+            publication_0='CN123456789A', name_0='同文献不同版本').status_code, 303)
+        with app.connect(self.service.shared) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM literature_pdf_files').fetchone()[0], 2)
+        from backup import build_backup, restore_backup
+        restored = self.root / 'restored-pdf'
+        restore_backup(io.BytesIO(build_backup(self.root)), restored)
+        with app.connect(restored / 'shared') as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM literature_pdf_files').fetchone()[0], 2)
+            self.assertIn(content, [r[0] for r in db.execute('SELECT content FROM literature_pdf_files')])
+
+    def test_pdf_invalid_batch_expiration_and_permissions(self):
+        self.assertEqual(self.pdf_preview(content=b'%PDF-broken').status_code, 400)
+        self.assertEqual(self.pdf_preview(names=['not-pdf.txt']).status_code, 400)
+        self.assertEqual(self.pdf_preview(names=['x.pdf'] * 21).status_code, 400)
+        self.assertEqual(self.pdf_preview(content=b'%PDF-' + b'x' * (20*1024*1024)).status_code, 400)
+        good = self.pdf_bytes()
+        self.assertEqual(self.post(self.admin, '/literature/pdf/preview', file=[
+            (io.BytesIO(good), 'CN123456789A.pdf'), (io.BytesIO(b'bad'), 'invalid.pdf')]).status_code, 400)
+        with app.connect(self.service.shared) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM literature_pdf_pending').fetchone()[0], 0)
+        self.assertEqual(self.pdf_preview(client=self.reader).status_code, 403)
+        self.assertEqual(self.post(self.reader, '/literature/pdf/commit').status_code, 403)
+        response = self.pdf_preview(names=['unknown.pdf'])
+        token = self.token(response)
+        self.assertEqual(self.post(self.admin, '/literature/pdf/commit', token=token,
+            publication_0='', name_0='扫描件').status_code, 400)
+        with app.connect(self.service.shared) as db:
+            db.execute('UPDATE literature_imports SET expires=0 WHERE token=?', (token,))
+        self.assertEqual(self.post(self.admin, '/literature/pdf/commit', token=token,
+            publication_0='CN123456789A', name_0='扫描件').status_code, 400)
+        self.pdf_preview()
+        with app.connect(self.service.shared) as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM literature_pdf_pending WHERE token=?', (token,)).fetchone())
+
+
 
 class ParserTest(unittest.TestCase):
+    def test_pdf_publication_from_page_text(self):
+        from literature_pdf import inspect_pdf
+        text = b'BT /F1 14 Tf 20 700 Td (US12345678B2) Tj ET'
+        objects = [b'<< /Type /Catalog /Pages 2 0 R >>',
+                   b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+                   b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+                   b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+                   b'<< /Length ' + str(len(text)).encode() + b' >>\nstream\n' + text + b'\nendstream']
+        content = bytearray(b'%PDF-1.4\n')
+        offsets = [0]
+        for i, obj in enumerate(objects, 1):
+            offsets.append(len(content))
+            content.extend(f'{i} 0 obj\n'.encode() + obj + b'\nendobj\n')
+        start = len(content)
+        content.extend(b'xref\n0 6\n0000000000 65535 f \n')
+        for offset in offsets[1:]:
+            content.extend(f'{offset:010d} 00000 n \n'.encode())
+        content.extend(f'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF'.encode())
+        result = inspect_pdf('unknown.pdf', bytes(content))
+        self.assertEqual(result['publication'], 'US12345678B2')
+        self.assertEqual(result['pages'], 1)
+
     def test_xlsx_and_csv_aliases(self):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w') as archive:
@@ -155,6 +282,13 @@ class LocalFlowTest(unittest.TestCase):
                     self.assertIn('CN111111111A', text)
                     template = browser.get('/literature/template').read().decode('utf-8-sig')
                     self.assertTrue(template.startswith('公开号,专利名称'))
+                    content = LibraryTest.pdf_bytes()
+                    preview = browser.upload_file('/literature/pdf/preview', filename='CN123456789A.pdf', payload=content)
+                    token = re.search(r'name="token"[^>]*value="([^"]+)"', preview.decode())[1]
+                    browser.post('/literature/pdf/commit', token=token, publication_0='CN123456789A', name_0='本地PDF').read()
+                    with app.connect(root) as db:
+                        pdfid = db.execute('SELECT id FROM literature_pdf_files').fetchone()[0]
+                    self.assertEqual(browser.get(f'/literature/pdf?id={pdfid}').read(), content)
                 finally:
                     server.shutdown()
                     thread.join()

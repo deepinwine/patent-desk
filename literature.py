@@ -2,6 +2,7 @@
 import csv
 import datetime as dt
 import io
+import hashlib
 import json
 import re
 import secrets
@@ -40,8 +41,17 @@ def init(db):
         document_id INTEGER REFERENCES literature(id) ON DELETE CASCADE,
         user_key TEXT NOT NULL, status TEXT NOT NULL, read_date TEXT NOT NULL DEFAULT '',
         notes TEXT NOT NULL DEFAULT '', PRIMARY KEY(document_id,user_key));
+    CREATE TABLE IF NOT EXISTS literature_pdf_files(
+        id TEXT PRIMARY KEY, document_id INTEGER NOT NULL REFERENCES literature(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, digest TEXT NOT NULL, content BLOB NOT NULL, created TEXT NOT NULL,
+        UNIQUE(document_id,digest));
+    CREATE INDEX IF NOT EXISTS literature_pdf_by_document ON literature_pdf_files(document_id);
     CREATE TABLE IF NOT EXISTS literature_imports(
         token TEXT PRIMARY KEY, user_key TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS literature_pdf_pending(
+        token TEXT NOT NULL REFERENCES literature_imports(token) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL, name TEXT NOT NULL, content BLOB NOT NULL,
+        PRIMARY KEY(token,ordinal));
     ''')
 
 
@@ -201,6 +211,13 @@ def page(db, q, key):
              '<form method="post" action="/literature/import/preview" enctype="multipart/form-data">'
              + context_controls(db, cid, q.get('topic', ''))
              + '<label>统一添加标签<input name="tags"></label><label>文件<input type="file" name="file" accept=".csv,.xlsx" required></label><button>上传并预览</button></form></section></details>')
+    body += ('<details><summary>批量导入 PDF 文献</summary><section>'
+             '<p>可多选 PDF，每批最多 20 份、合计 45 MB，单份最多 20 MB。优先从文件名识别公开号，'
+             '其次尝试前两页文字；扫描件不做 OCR。确认前可修改公开号和标题，标题默认使用文件名。</p>'
+             '<form method="post" action="/literature/pdf/preview" enctype="multipart/form-data">'
+             + context_controls(db, cid, q.get('topic', ''))
+             + '<label>统一添加标签<input name="tags"></label><label>PDF 文件<input type="file" name="file" accept=".pdf,application/pdf" multiple required></label>'
+             '<button>上传并预览 PDF</button></form></section></details>')
     doc = None
     if q.get('edit'):
         doc = db.execute('SELECT * FROM literature WHERE id=?', (q['edit'],)).fetchone()
@@ -240,7 +257,14 @@ def page(db, q, key):
         body += f'<p>{esc(row["publication"])} · <a href="{esc(location(cid) + ("&" if cid else "?") + urlencode({"edit": docid}))}">编辑文献</a>'
         if row['url']:
             body += f' · <a href="{esc(row["url"])}" target="_blank" rel="noopener noreferrer">打开原文</a>'
-        body += '</p>'
+        body += '</p><div class="literature-pdfs">'
+        for pdf in db.execute('SELECT id,name FROM literature_pdf_files WHERE document_id=? ORDER BY created,id', (docid,)):
+            body += (f'<p>PDF：{esc(pdf["name"])} · <a href="/literature/pdf?id={pdf["id"]}&amp;view=1" target="_blank" rel="noopener">阅读 PDF</a>'
+                     f' · <a href="/literature/pdf?id={pdf["id"]}">下载</a></p>')
+        body += ('<details><summary>给此文献上传 PDF</summary><form method="post" action="/literature/pdf/preview" enctype="multipart/form-data">'
+                 + hidden(cid) + f'<input type="hidden" name="document_id" value="{docid}">'
+                 '<label>PDF 文件<input type="file" name="file" accept=".pdf,application/pdf" multiple required></label>'
+                 '<button>上传并预览</button></form></details></div>')
         for kind, label, query in [
             ('tag', '标签', 'SELECT tag,tag FROM literature_tags WHERE document_id=? ORDER BY tag'),
             ('topic', '专题', 'SELECT topic,topic FROM literature_topics WHERE document_id=? ORDER BY topic'),
@@ -272,6 +296,9 @@ def page(db, q, key):
 def post(handler, path, f, files, db):
     key = user_key(handler)
     cid = case_context(db, f)
+    if path in ('/literature/pdf/preview', '/literature/pdf/commit'):
+        pdf_post(handler, path, f, files, db, key, cid)
+        return
     if path == '/literature/import/preview':
         uploads = files.get('file', [])
         if not uploads:
@@ -288,6 +315,8 @@ def post(handler, path, f, files, db):
         if not saved:
             raise ValueError('导入预览已过期或已提交，请重新上传')
         payload = json.loads(saved[0])
+        if payload.get('type') == 'pdf':
+            raise ValueError('请使用 PDF 导入确认表单')
         cid = case_context(db, payload)
         for row in payload['rows']:
             db.execute('INSERT OR IGNORE INTO literature(publication,name,url,created) VALUES(?,?,?,?)', (row['publication'], row['name'], row['url'], dt.date.today().isoformat()))
@@ -333,4 +362,87 @@ def post(handler, path, f, files, db):
                 attach(db, doc, cid, f.get('topic', ''), f.get('tags', ''))
     else:
         raise ValueError('不支持的文献操作')
+    handler.redirect(location(cid))
+
+
+def pdf_post(handler, path, f, files, db, key, cid):
+    from literature_pdf import inspect_pdf, MAX_FILES, MAX_BATCH_BYTES
+    if path.endswith('/preview'):
+        uploads = files.get('file', [])
+        if not uploads or len(uploads) > MAX_FILES:
+            raise ValueError('每次请选择 1 至 20 份 PDF')
+        if sum(len(content) for _, content in uploads) > MAX_BATCH_BYTES:
+            raise ValueError('每批 PDF 合计不得超过 45 MB')
+        existing = None
+        if f.get('document_id'):
+            existing = db.execute('SELECT id,publication,name FROM literature WHERE id=?', (f['document_id'],)).fetchone()
+            if not existing:
+                raise ValueError('文献不存在')
+        rows = []
+        for name, content in uploads:
+            try:
+                info = inspect_pdf(name, content)
+            except ValueError as error:
+                raise ValueError(f'{name}：{error}') from None
+            rows.append({'publication': existing['publication'] if existing else info['publication'],
+                         'name': existing['name'] if existing else info['name'], 'pages': info['pages']})
+        token = secrets.token_urlsafe(24)
+        payload = {'type': 'pdf', 'rows': rows, 'case_id': cid, 'topic': f.get('topic', '').strip(),
+                   'tags': f.get('tags', ''), 'document_id': existing['id'] if existing else None}
+        db.execute('DELETE FROM literature_imports WHERE expires<?', (int(time.time()),))
+        db.execute('INSERT INTO literature_imports VALUES(?,?,?,?)', (token, key, json.dumps(payload), int(time.time())+3600))
+        db.executemany('INSERT INTO literature_pdf_pending VALUES(?,?,?,?)',
+                       [(token, index, name, content) for index, (name, content) in enumerate(uploads)])
+        body = ('<section><h2>PDF 导入预览</h2><p>请核对公开号和标题，无法识别的公开号需手动填写。'
+                '同一公开号合并到已有文献，保留阅读记录；相同文件不重复保存，不同版本分别保留。</p>'
+                '<form method="post" action="/literature/pdf/commit">'
+                f'<input type="hidden" name="token" value="{token}">')
+        if cid:
+            case = db.execute('SELECT number FROM cases WHERE id=?', (cid,)).fetchone()
+            body += f'<p>关联案件：{esc(case[0] or "待补录")}</p>'
+        body += f'<p>专题：{esc(payload["topic"]) or "无"}；标签：{esc(payload["tags"]) or "无"}</p>'
+        for index, row in enumerate(rows):
+            body += (f'<fieldset><legend>{esc(uploads[index][0])} · {row["pages"]} 页</legend>'
+                     f'<label>公开号<input name="publication_{index}" value="{esc(row["publication"])}" required></label>'
+                     f'<label>专利名称<input name="name_{index}" value="{esc(row["name"])}" required></label></fieldset>')
+        body += f'<button>确认导入 PDF</button></form><a href="{location(cid)}">取消并返回</a></section>'
+        handler.send(handler.render_page('PDF 导入预览', body, active_nav='literature'))
+        return
+    saved = db.execute('SELECT payload FROM literature_imports WHERE token=? AND user_key=? AND expires>?',
+                       (f.get('token', ''), key, int(time.time()))).fetchone()
+    if not saved:
+        raise ValueError('导入预览已过期或已提交，请重新上传')
+    payload = json.loads(saved[0])
+    if payload.get('type') != 'pdf':
+        raise ValueError('请使用表格导入确认表单')
+    cid = case_context(db, payload)
+    existing = None
+    if payload['document_id']:
+        existing = db.execute('SELECT id,publication FROM literature WHERE id=?', (payload['document_id'],)).fetchone()
+        if not existing:
+            raise ValueError('文献不存在，请重新上传')
+    # Validate every row before any writes, so a correction can retry the same preview.
+    rows = []
+    for index in range(len(payload['rows'])):
+        pub = publication(f.get(f'publication_{index}', ''))
+        name = f.get(f'name_{index}', '').strip()
+        if not name:
+            raise ValueError(f'第 {index+1} 份 PDF 请填写专利名称')
+        if existing and pub != existing['publication']:
+            raise ValueError('为已有文献上传时，公开号必须与该文献一致')
+        pending = db.execute('SELECT name,content FROM literature_pdf_pending WHERE token=? AND ordinal=?',
+                             (f['token'], index)).fetchone()
+        if not pending:
+            raise ValueError('暂存 PDF 不存在，请重新上传')
+        rows.append((pub, name, pending))
+    for pub, name, pending in rows:
+        db.execute('INSERT OR IGNORE INTO literature(publication,name,url,created) VALUES(?,?,?,?)',
+                   (pub, name, '', dt.date.today().isoformat()))
+        doc = db.execute('SELECT id FROM literature WHERE publication=?', (pub,)).fetchone()[0]
+        content = pending['content']
+        db.execute('INSERT OR IGNORE INTO literature_pdf_files VALUES(?,?,?,?,?,?)',
+                   (secrets.token_hex(16), doc, pending['name'], hashlib.sha256(content).hexdigest(), content,
+                    dt.datetime.now(dt.timezone.utc).isoformat()))
+        attach(db, doc, cid, payload['topic'], payload['tags'])
+    db.execute('DELETE FROM literature_imports WHERE token=?', (f['token'],))
     handler.redirect(location(cid))

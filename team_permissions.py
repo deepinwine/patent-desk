@@ -84,12 +84,12 @@ def targets_for(service, path, fields):
 
 def authorize(service, user, path, method, fields):
     role = user['role']
-    if method == 'GET' and path in ('/literature', '/literature/template'):
+    if method == 'GET' and path in ('/literature', '/literature/template', '/literature/pdf'):
         return []
     if method == 'POST' and path == '/literature/reading':
         return []
     if method == 'POST' and path in ('/literature/save', '/literature/batch', '/literature/unlink',
-            '/literature/import/preview', '/literature/import/commit'):
+            '/literature/import/preview', '/literature/import/commit', '/literature/pdf/preview', '/literature/pdf/commit'):
         if role == 'reader':
             raise Denied('只读账号不能修改共用文献。')
         return []

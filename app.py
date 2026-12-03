@@ -2617,6 +2617,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(self.render_page('编辑 OA 案件' if oa_case else '新建 OA 案件', oa_case_form(oa_case), active_nav='oa'))
             elif u.path == '/deadlines':
                 self.send(self.render_page('专利期限', '<p>手动登记期限，系统不推算法定期限。未完成事项按日期标记。</p>'+self.deadline_table(db), active_nav='ledger'))
+            elif u.path == '/literature/pdf':
+                pdf = db.execute('SELECT name,content FROM literature_pdf_files WHERE id=?', (q.get('id', ''),)).fetchone()
+                if not pdf:
+                    raise LookupError('PDF 不存在')
+                self.send(pdf['content'], 'application/pdf', filename=None if q.get('view') == '1' else pdf['name'])
             elif u.path == '/literature/template':
                 self.send('公开号,专利名称,链接,标签\r\n'.encode('utf-8-sig'), 'text/csv; charset=utf-8', filename='专利文献导入模板.csv')
             elif u.path == '/literature':
