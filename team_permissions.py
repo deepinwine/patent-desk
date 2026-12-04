@@ -5,7 +5,7 @@ import app as legacy
 from team_store import MANAGERS
 
 READ_PATHS = frozenset(('/', '/workspace', '/manage', '/workspace/folder-counts', '/case', '/oa',
-    '/deadlines', '/trash', '/ledger-columns.js', '/workspace.css', '/team.css', '/preview', '/preview/page'))
+    '/deadlines', '/trash', '/ledger-columns.js', '/workspace.css', '/team.css', '/preview', '/preview/page', '/password'))
 PRIVATE_GET = frozenset(('/personal-work', '/personal-work/report', '/personal-work/delete',
     '/personal-projects', '/personal-projects/file', '/personal-projects/delete'))
 PRIVATE_POST = frozenset(('/personal-work/save', '/personal-work/delete',

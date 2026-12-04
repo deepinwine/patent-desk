@@ -1,7 +1,9 @@
 """Server collaboration contract; never touches the real data directory."""
 import io
+import json
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -256,6 +258,74 @@ class TeamFlowTest(unittest.TestCase):
                 soup = BeautifulSoup(response.data, 'html.parser')
                 forms = [f.get('action') for f in soup.find_all('form') if f.get('method', '').lower() == 'post']
                 self.assertTrue(all(action in ('/logout', '/ledger/sort', '/ledger/page-size') for action in forms), forms)
+
+    def test_signed_in_user_changes_own_password(self):
+        # No role restriction: the form only ever targets the signed-in account.
+        from accounts import token_hash, SESSION_SECONDS
+        self.assertEqual(self.web.test_client().get('/password').status_code, 303)
+        other_device = self.login('经办甲')
+        for client in (self.alice, self.manager, self.reader):
+            with self.subTest(client=client):
+                # Business pages drop links to paths the role may not open; /password must survive that for everyone.
+                self.assertIn('class="password-link"', client.get('/').get_data(as_text=True))
+                self.assertIn('<h1>修改密码</h1>', client.get('/password').get_data(as_text=True))
+        self.assertIn('class="password-link"', self.admin.get('/team/users').get_data(as_text=True))
+        refused = [
+            ({'current_password': 'wrong-password', 'password': 'fresh-password', 'confirm_password': 'fresh-password'},
+             '当前密码不正确'),
+            ({'current_password': 'correct-password', 'password': 'fresh-password', 'confirm_password': 'fresh-password-2'},
+             '两次输入的新密码不一致'),
+            ({'current_password': 'correct-password', 'password': 'correct-password', 'confirm_password': 'correct-password'},
+             '新密码不能与当前密码相同'),
+            ({'current_password': 'correct-password', 'password': 'short', 'confirm_password': 'short'}, '10 至 256'),
+        ]
+        for fields, message in refused:
+            with self.subTest(message=message):
+                response = self.post(self.alice, '/password', **fields)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(message, response.get_data(as_text=True))
+        self.assertEqual(self.login('经办甲').get('/').status_code, 200)
+        response = self.post(self.alice, '/password', current_password='correct-password',
+                             password='fresh-password', confirm_password='fresh-password')
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers['Location'], '/password?changed=1')
+        self.assertIn('密码已修改', self.alice.get('/password?changed=1').get_data(as_text=True))
+        # The browser that changed it stays signed in; every other session of the account is dropped.
+        self.assertEqual(self.alice.get('/').status_code, 200)
+        self.assertEqual(other_device.get('/').status_code, 303)
+        with legacy.connect(self.service.shared) as db:
+            rows = db.execute("SELECT actor_name,targets FROM team_audit WHERE action='修改密码'").fetchall()
+        self.assertEqual([(row['actor_name'], json.loads(row['targets'])) for row in rows], [('经办甲', [self.alice_key])])
+        guest = self.web.test_client()
+        guest.get('/login')
+        with guest.session_transaction() as sess:
+            csrf = sess['csrf']
+        self.assertEqual(guest.post('/login', data={'username': '经办甲', 'password': 'correct-password', '_csrf': csrf}).status_code, 400)
+        self.assertEqual(guest.post('/login', data={'username': '经办甲', 'password': 'fresh-password', '_csrf': csrf}).status_code, 303)
+        # A "stay signed in" login keeps that choice across the change.
+        kept = self.web.test_client()
+        kept.get('/login')
+        with kept.session_transaction() as sess:
+            csrf = sess['csrf']
+        self.assertEqual(kept.post('/login', data={'username': '业务主管', 'password': 'correct-password',
+                                                   'remember': '1', '_csrf': csrf}).status_code, 303)
+        self.assertEqual(self.post(kept, '/password', current_password='correct-password',
+                                   password='another-password', confirm_password='another-password').status_code, 303)
+        with kept.session_transaction() as sess:
+            token = sess['token']
+        with self.service.accounts.connect() as db:
+            expires = db.execute('SELECT expires_at FROM sessions WHERE token_hash=?', (token_hash(token),)).fetchone()[0]
+        self.assertGreater(expires - time.time(), SESSION_SECONDS)
+
+    def test_password_change_is_throttled_like_login(self):
+        # Guessing the current password through this form hits the same limit as guessing it at /login.
+        fields = {'current_password': 'wrong-password', 'password': 'fresh-password', 'confirm_password': 'fresh-password'}
+        for _ in range(10):
+            self.assertEqual(self.post(self.alice, '/password', **fields).status_code, 400)
+        refused = self.post(self.alice, '/password', current_password='correct-password',
+                            password='fresh-password', confirm_password='fresh-password')
+        self.assertEqual(refused.status_code, 429)
+        self.assertIsNotNone(self.service.accounts.authenticate('经办甲', 'correct-password', False))
 
     def test_backup_rejects_traversal_and_overwrite(self):
         from backup import restore_backup

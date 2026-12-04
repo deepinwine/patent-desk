@@ -9,3 +9,7 @@
 .ui-scale button{display:inline-block;margin:0;padding:5px 8px;min-height:0;border:1px solid #68879a;border-radius:6px;color:#f5fbff;background:#203b50;font-size:15px;font-weight:600;line-height:1.2;cursor:pointer}
 .ui-scale button:hover{background:#325770}
 .ui-scale [data-scale="="]{min-width:54px;font-variant-numeric:tabular-nums}
+/* 顶栏「修改密码」：次要操作，做成文字链接，和旁边的退出登录按钮区分开；.team-done 是修改成功后的提示。 */
+.header-tools .password-link{flex:none;color:#c5d9e8;font-size:15px;border-bottom:1px solid #68879a}
+.header-tools .password-link:hover{color:#fff;border-bottom-color:#fff}
+.team-done{color:#0f6b4f}

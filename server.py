@@ -16,7 +16,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import app as legacy
-from accounts import REMEMBER_SECONDS
+from accounts import REMEMBER_SECONDS, WrongPassword
 from team_store import TeamService, ROLES, MANAGERS
 from team_permissions import (authorize, Denied, targets_for, ADMIN_PATHS, MANAGER_PATHS,
                               PRIVATE_GET, PRIVATE_POST, READ_PATHS)
@@ -31,6 +31,8 @@ UI_SCALE_CONTROL = ('<div class="ui-scale" role="group" aria-label="界面大小
                     '<button type="button" data-scale="-" title="缩小界面">A−</button>'
                     '<button type="button" data-scale="=" title="恢复默认大小" aria-label="当前界面大小，点击恢复默认">100%</button>'
                     '<button type="button" data-scale="+" title="放大界面">A+</button></div>')
+# Self-service password change, offered to every signed-in account on team pages and business pages alike.
+PASSWORD_LINK = '<a class="password-link" href="/password">修改密码</a>'
 UI_SCALE_SCRIPT = """(function(){var K='patent-desk.scale',MIN=0.7,MAX=1.3;
 function current(){try{var v=parseFloat(localStorage.getItem(K));return v>=MIN&&v<=MAX?v:1}catch(e){return 1}}
 function apply(v){document.documentElement.style.zoom=v===1?'':String(v);
@@ -128,7 +130,8 @@ def create_app(config=None):
     @web.context_processor
     def context():
         return {'user': getattr(g, 'user', None), 'csrf': session.get('csrf', ''), 'roles': ROLES,
-                'ui_scale': UI_SCALE_CONTROL, 'ui_scale_script': UI_SCALE_SCRIPT}
+                'ui_scale': UI_SCALE_CONTROL, 'ui_scale_script': UI_SCALE_SCRIPT,
+                'password_link': PASSWORD_LINK}
 
     @web.errorhandler(HTTPException)
     def http_error(error):
@@ -216,6 +219,35 @@ def create_app(config=None):
             if action:
                 return redirect('/team/users', code=303)
             return render_template('team_users.html', members=service.accounts.members())
+
+    @web.route('/password', methods=['GET', 'POST'])
+    def change_password():
+        user = current_user(service)
+        error = ''
+        new = request.form.get('password', '')
+        if request.method == 'POST':
+            request.max_content_length = 16_384
+            address = request.remote_addr or ''
+            with service.lock():
+                if service.accounts.throttled(user['username'], address):
+                    abort(429, '尝试次数过多，请 15 分钟后重试。')
+                if new != request.form.get('confirm_password', ''):
+                    error = '两次输入的新密码不一致。'
+                else:
+                    try:
+                        token = service.accounts.change_password(session.get('token', ''),
+                            request.form.get('current_password', ''), new)
+                    except WrongPassword:
+                        service.accounts.login_failed(user['username'], address)
+                        error = '当前密码不正确。'
+                    except ValueError as exc:
+                        error = str(exc)
+                    else:
+                        service.audit(user['storage_key'], '修改密码', [user['storage_key']])
+                        session['token'] = token
+                        return redirect('/password?changed=1', code=303)
+        return render_template('team_password.html', error=error,
+                               changed=request.args.get('changed') == '1'), (400 if error else 200)
 
     @web.get('/team/audit')
     def audit():
@@ -417,6 +449,9 @@ def adapt_page(service, user, document, private=False):
         tools = soup.new_tag('div', attrs={'class': 'header-tools'})
         for element in header.find_all(['a', 'form'], class_=['backup-link', 'account-controls']):
             tools.append(element.extract())
+        account = tools.find('form', class_='account-controls')
+        if account:
+            account.insert_before(BeautifulSoup(PASSWORD_LINK, 'html.parser'))
         tools.append(BeautifulSoup(UI_SCALE_CONTROL, 'html.parser'))
         header.append(tools)
     role = user['role']

@@ -28,6 +28,10 @@ def username_key(name):
     return unicodedata.normalize('NFKC', name.strip()).casefold()
 
 
+class WrongPassword(ValueError):
+    """The signed-in account's current password did not verify; count it as a failed login attempt."""
+
+
 class AccountStore:
     def __init__(self, directory):
         directory.mkdir(parents=True, exist_ok=True)
@@ -195,3 +199,26 @@ class AccountStore:
             if not user:
                 raise ValueError('账户不存在。')
             self.update_password(db, user['storage_key'], salt, digest, iterations)
+
+    def change_password(self, token, current, new):
+        """Signed-in password change: every session is dropped, then this browser gets a new one."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('''SELECT u.storage_key,u.salt,u.iterations,u.password_hash,s.expires_at FROM sessions s
+                                JOIN users u USING(storage_key) WHERE token_hash=?''', (token_hash(token),)).fetchone()
+            if not row:
+                raise LookupError('登录已失效，请重新登录。')
+            # One hash per attempt, like /login: the new password is only hashed once this one verifies.
+            if not hmac.compare_digest(password_hash(current, row['salt'], row['iterations']), row['password_hash']):
+                raise WrongPassword('当前密码不正确。')
+            if new == current:
+                raise ValueError('新密码不能与当前密码相同。')
+            salt, digest, iterations = self.credentials(new)
+            self.update_password(db, row['storage_key'], salt, digest, iterations)
+            now = int(time.time())
+            # Only a "stay signed in" session outlives the ordinary session length.
+            remember = row['expires_at'] - now > SESSION_SECONDS
+            token = secrets.token_urlsafe(32)
+            db.execute('INSERT INTO sessions VALUES(?,?,?)',
+                       (token_hash(token), row['storage_key'], now + (REMEMBER_SECONDS if remember else SESSION_SECONDS)))
+        return token
