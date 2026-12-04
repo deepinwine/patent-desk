@@ -17,7 +17,9 @@ def extract(path, name, kind='case'):
         if kind == 'case':
             return data['claim'], base64.b64decode(data['figure']) if data['figure'] else None, data['status']
         return data
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        return ('', None, '提取超时，可人工填写') if kind == 'case' else {'text':'', 'front':'', 'status':'提取超时，原文件已保存'}
+    except (OSError, ValueError):
         return ('', None, '提取失败，可人工填写') if kind == 'case' else {'text':'', 'front':'', 'status':'解析失败，原文件已保存'}
 
 
@@ -35,8 +37,8 @@ def main():
         claim, figure, status = case_reading.extract(path, job['name'])
         result = {'claim':claim, 'figure':base64.b64encode(figure).decode() if figure else '', 'status':status}
     else:
-        from patent_pdf import extract_pdf
-        text, front, status = extract_pdf(path.read_bytes())
+        from patent_pdf import _extract_pdf_in_process
+        text, front, status = _extract_pdf_in_process(path.read_bytes())
         result = {'text':text, 'front':front, 'status':status}
     print(json.dumps(result, ensure_ascii=False))
 

@@ -213,6 +213,15 @@ class MergeFlowTest(unittest.TestCase):
             if control:
                 self.assertFalse(control.has_attr('readonly'))
 
+    def test_personal_research_pdf_timeout_preserves_original(self):
+        import subprocess
+        from unittest.mock import patch
+        from patent_pdf import extract_pdf
+        with patch('subprocess.run', side_effect=subprocess.TimeoutExpired('parser',12)):
+            body, front, status = extract_pdf(b'%PDF-invalid-but-retained')
+        self.assertEqual((body,front), ('',''))
+        self.assertIn('超时', status)
+
 
 if __name__ == '__main__':
     unittest.main()

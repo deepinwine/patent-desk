@@ -13,6 +13,16 @@ FIELD_MARKER = re.compile(r'\([0-9]{2}\)|(?:地址|发明人|代理机构|摘要
 
 
 def extract_pdf(content):
+    import tempfile
+    from extraction_worker import extract
+    with tempfile.TemporaryDirectory(prefix='patent-research-pdf-') as directory:
+        path = Path(directory)/'source.pdf'
+        path.write_bytes(content)
+        result = extract(path, 'source.pdf', 'pdf')
+        return result['text'], result['front'], result['status']
+
+
+def _extract_pdf_in_process(content):
     vendor = str(Path(__file__).resolve().parent / 'vendor')
     if vendor not in sys.path:
         sys.path.insert(0, vendor)
