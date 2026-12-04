@@ -18,7 +18,7 @@ jobs:
       - name: 安装 Python 依赖
         run: pip install -r requirements-lock.txt
       - name: 权限、回归与生产服务测试
-        run: python -m unittest -v test_app.py test_team.py test_runtime.py
+        run: python -m unittest discover -v
       - name: 检查依赖与 Compose 配置
         env:
           DOMAIN: patent.example.com
@@ -29,6 +29,6 @@ jobs:
       - name: 构建实际部署镜像
         run: docker build --tag patent-desk-server:ci .
       - name: 镜像内验证服务启动和 Office 预览
-        run: docker run --rm patent-desk-server:ci python -m unittest -v test_runtime.py test_team.TeamFlowTest.test_office_online_preview
+        run: docker run --rm patent-desk-server:ci python -m unittest discover -v
       - name: 验证 HTTPS 代理配置
         run: docker run --rm -e DOMAIN=patent.example.com -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile

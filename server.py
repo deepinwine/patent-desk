@@ -81,7 +81,8 @@ def create_app(config=None):
             origin = request.headers.get('Origin')
             if origin and origin != request.host_url.rstrip('/'):
                 abort(400, '拒绝跨来源请求。')
-            supplied = request.form.get('_csrf', '')
+            supplied = (request.headers.get('X-Notes-Key', '') if request.path.startswith('/patent-notes/')
+                        else request.form.get('_csrf', ''))
             if not supplied.isascii() or not hmac.compare_digest(supplied, session['csrf']):
                 abort(400, '页面已失效，请刷新后重试。')
         public = request.path in ('/login', '/setup', '/workspace.css', '/team.css')
@@ -99,6 +100,11 @@ def create_app(config=None):
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
             "form-action 'self'; frame-ancestors 'none'")
+        if request.path.startswith('/patent-notes/'):
+            response.headers['X-Frame-Options'] = 'SAMEORIGIN'
+            response.headers['Content-Security-Policy'] = (
+                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; "
+                "frame-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'")
         if request.is_secure:
             response.headers['Strict-Transport-Security'] = 'max-age=31536000'
         return response
@@ -224,6 +230,13 @@ def create_app(config=None):
     def stylesheet():
         return send_file(legacy.ROOT / request.path.lstrip('/'), mimetype='text/css')
 
+    @web.route('/patent-notes', defaults={'route':''}, methods=['GET'])
+    @web.route('/patent-notes/', defaults={'route':'/'}, methods=['GET'])
+    @web.route('/patent-notes/<path:route>', methods=['GET','POST'])
+    def notes(route):
+        from server_notes import response
+        return response(service, current_user(service), route if route in ('','/') else '/'+route)
+
     @web.route('/', defaults={'path': ''}, methods=['GET', 'POST'])
     @web.route('/<path:path>', methods=['GET', 'POST'])
     def business(path):
@@ -237,6 +250,45 @@ def create_app(config=None):
             if mutating:
                 require_versions(service, targets, fields)
             bridge = TeamHandler(service, user)
+            if request.method == 'POST' and route in ('/reading/preference', '/reading/comment', '/reading/star'):
+                if route == '/reading/preference':
+                    display = fields.get('display')
+                    if display not in ('list','reading'):
+                        raise ValueError('无效阅览模式')
+                    session['reading_display'] = display
+                    return {'ok':True}
+                cid = int(fields['case_id'])
+                with legacy.connect(service.shared) as db:
+                    if route == '/reading/comment':
+                        body = fields.get('body','')
+                        if len(body)>10000:
+                            raise ValueError('批注最多 10000 字符')
+                        db.execute('''INSERT INTO team_reading_comments VALUES(?,?,?)
+                            ON CONFLICT(user_key,case_id) DO UPDATE SET body=excluded.body''', (user['storage_key'],cid,body))
+                    elif fields.get('starred') == '1':
+                        db.execute('INSERT OR IGNORE INTO team_reading_stars VALUES(?,?)', (user['storage_key'],cid))
+                    else:
+                        db.execute('DELETE FROM team_reading_stars WHERE user_key=? AND case_id=?', (user['storage_key'],cid))
+                return redirect(legacy.ledger_url(legacy.submitted_view(fields),display='reading')+f'#reading-case-{cid}', code=303)
+            if request.method == 'POST' and route == '/reading/initialize':
+                import time
+                from extraction_worker import extract
+                processed = []
+                deadline = time.monotonic()+30
+                with legacy.connect(service.shared) as db:
+                    for source, cid in targets:
+                        if time.monotonic()>deadline:
+                            break
+                        row = db.execute("""SELECT a.* FROM attachments a WHERE a.id=coalesce(
+                            (SELECT attachment_id FROM final_application_files WHERE case_id=?),
+                            (SELECT id FROM attachments WHERE case_id=? AND category='申请文件' ORDER BY id DESC LIMIT 1))""", (cid,cid)).fetchone()
+                        if row:
+                            data = extract(service.shared/'uploads'/row['stored'], row['name'])
+                            legacy.case_reading.refresh(db, service.shared, row, True, data)
+                            processed.append((source,cid))
+                service.bump(processed)
+                service.audit(user['storage_key'], route, processed)
+                return redirect('/?display=reading', code=303)
             if request.method == 'POST' and route in ('/ledger/sort', '/ledger/page-size'):
                 view = legacy.submitted_view(fields)
                 if route == '/ledger/sort':
@@ -327,8 +379,12 @@ def request_fields():
     for key in ('view_department', 'view_rating', 'view_assignees', 'view_status', 'view_inventor', 'view_year'):
         if key in data:
             fields[key] = tuple(data.getlist(key))
-    if 'document_ids' in data:
-        fields['document_ids'] = data.getlist('document_ids')
+    for key in ('document_ids','project_ids','entry_ids','research_ids'):
+        if key in data:
+            fields[key] = data.getlist(key)
+    for key in data:
+        if key == 'view_missing_attachment' or key.startswith('view_filter_custom_'):
+            fields[key] = tuple(data.getlist(key))
     return fields
 
 
@@ -353,10 +409,41 @@ class TeamHandler(legacy.Handler):
         self.account = user
         self.command = request.method
         self.path = request.full_path.rstrip('?')
+        if request.method=='GET' and request.path in ('/','/workspace','/workspace/folders') and 'display' not in request.args and session.get('reading_display'):
+            self.path += ('&' if '?' in self.path else '?')+'display='+session['reading_display']
         self.headers = request.headers
         self.response = None
         self.private = request.path in PRIVATE_GET | PRIVATE_POST
         self.data_dir = service.private_data(user['storage_key']) if self.private else service.shared
+
+    def configure_reading_context(self, db):
+        if self.private:
+            return
+        db.execute('CREATE TEMP TABLE team_current_user(user_key TEXT)')
+        db.execute('INSERT INTO team_current_user VALUES(?)', (self.account['storage_key'],))
+        db.execute('''CREATE TEMP VIEW case_reading_comments AS SELECT case_id,body
+            FROM team_reading_comments JOIN team_current_user USING(user_key)''')
+        db.execute('''CREATE TEMP VIEW case_reading_stars AS SELECT case_id
+            FROM team_reading_stars JOIN team_current_user USING(user_key)''')
+
+    def reading_view(self, db, cases, *args):
+        # The legacy bulk editor renders all visible cases in a single form.
+        # Only editable cases may appear in that form; the normal reading view stays complete.
+        editing = args[7]
+        if editing:
+            cases = [row for row in cases if self.server.can_edit(self.account, 'ledger', row['id'])]
+        return super().reading_view(db, cases, *args)
+
+    def start_reading_jobs(self):
+        from extraction_worker import extract
+        jobs = getattr(self,'reading_jobs',{})
+        for cid, aid in jobs.items():
+            with legacy.connect(self.data_dir) as db:
+                row = db.execute('SELECT * FROM attachments WHERE id=? AND case_id=?', (aid,cid)).fetchone()
+                if row:
+                    data = extract(self.data_dir/'uploads'/row['stored'], row['name'])
+                    legacy.case_reading.refresh(db,self.data_dir,row,True,data)
+        self.reading_jobs = {}
 
     def session_token(self):
         return session.get('token', '')
@@ -424,7 +511,7 @@ def adapt_page(service, user, document, private=False):
                 allowed = True
             except (Denied, ValueError, LookupError, TypeError):
                 # Selection forms choose cases client side; each selection is checked on submit.
-                allowed = form.get('id') == 'case-selection' and role != 'reader'
+                allowed = form.get('id') in ('case-selection','reading-selection') and role != 'reader'
                 if action == '/oa/save' and target_select and role != 'reader':
                     allowed = any(option.get('value') for option in target_select.find_all('option'))
         if allowed:
@@ -477,6 +564,9 @@ def adapt_page(service, user, document, private=False):
                 paragraph.decompose()
     # Suggestions come from this deployment's accounts and cases, never the source author's names.
     for control in soup.find_all('input', attrs={'name': 'assignee'}):
+        owner_form = control.find_parent('form') or soup.find('form',id=control.get('form'))
+        if not owner_form or owner_form.get('method','get').lower() != 'post':
+            continue
         control['readonly'] = ''
         control['title'] = '负责人由主管或管理员分配'
     for field in ('assignee', 'department'):
@@ -500,7 +590,7 @@ def adapt_page(service, user, document, private=False):
         parsed = urlsplit(link['href'])
         path = parsed.path
         fields = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-        if path == '/attachment':
+        if path in ('/attachment','/reading/full'):
             try:
                 authorize(service, user, path, 'GET', fields)
             except (Denied, ValueError, LookupError):

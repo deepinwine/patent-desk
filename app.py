@@ -17,6 +17,7 @@ import unicodedata
 import uuid
 import webbrowser
 import zipfile
+from collections import Counter
 from email.parser import BytesParser
 from email.policy import default
 from http.client import HTTPConnection, HTTPException
@@ -31,8 +32,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from accounts import AccountStore, REMEMBER_SECONDS, token_hash
 import personal_projects
+import project_features
 import personal_work
 import literature
+import patent_research
+import case_reading
+from patent_notes.app import MountedHandler as NotesHandler, Runtime as NotesRuntime
 from weekly_excel import weekly_workbook
 from xlsx_export import COLUMNS as EXPORT_COLUMNS, XLSX_MIME, ledger_workbook
 from xlsx_import import read_cases
@@ -47,12 +52,12 @@ STAGE_CATEGORIES = {
 }
 CATEGORIES = [*STAGE_CATEGORIES.values(), '申请文件']
 TYPES = ['发明', '实用新型', '外观设计']
-PROGRESS_OPTIONS = ('待分配', '技术交底', '权要', '说明书', '已递交')
+PROGRESS_OPTIONS = ('待分配', '技术交底', '权要', '说明书', '已递交', '暂停')
 RATINGS = tuple(str(value) for value in range(6))
 UNRATED = '未评级'
 LITHO_DEPARTMENT = '临港-LITHO'
 FIELD_SUGGESTIONS = {
-    'assignee': ('孙泽高', '田静', '任卿龙', '谭谦', '蒋佳', '郭李君'),
+    'assignee': (),
     'department': ('临港-PIE', '临港-ETCH', '临港-WET', '临港-DIFF', '临港-CMP', LITHO_DEPARTMENT, '临港-TF', '工艺'),
 }
 DEFAULT_PROGRESS = PROGRESS_OPTIONS[0]
@@ -113,6 +118,20 @@ def init(data=None):
         CREATE TABLE IF NOT EXISTS personal_projects(
             id INTEGER PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL,
             due TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS patent_research(
+            id INTEGER PRIMARY KEY, title TEXT NOT NULL, company TEXT NOT NULL DEFAULT '',
+            technology TEXT NOT NULL DEFAULT '', publication TEXT NOT NULL DEFAULT '',
+            tags TEXT NOT NULL DEFAULT '', filing_date TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS patent_research_files(
+            id TEXT PRIMARY KEY NOT NULL, research_id INTEGER NOT NULL REFERENCES patent_research(id) ON DELETE CASCADE,
+            name TEXT NOT NULL, content BLOB NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS patent_research_files_by_record ON patent_research_files(research_id);
+        CREATE TABLE IF NOT EXISTS patent_research_pdf_text(
+            file_id TEXT PRIMARY KEY NOT NULL REFERENCES patent_research_files(id) ON DELETE CASCADE,
+            sha256 TEXT NOT NULL UNIQUE, body TEXT NOT NULL, status TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS ledger_custom_columns(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS ledger_hidden_columns(column_key TEXT PRIMARY KEY);
@@ -186,6 +205,10 @@ def init(data=None):
         for column, _ in personal_work.EXCEL_FIELDS:
             if column not in work_columns:
                 db.execute(f"ALTER TABLE personal_work_entries ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        research_columns = {row['name'] for row in db.execute('PRAGMA table_info(patent_research)')}
+        for column in ('importance', 'comment', 'folder'):
+            if column not in research_columns:
+                db.execute(f"ALTER TABLE patent_research ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         # Additive migration preserves existing case IDs and all related data.
         columns = {r['name'] for r in db.execute('PRAGMA table_info(cases)')}
         for column in ('inventors', 'department', 'custom_progress', 'assignee', 'deleted_at', 'rating',
@@ -225,6 +248,12 @@ def init(data=None):
             db.execute('UPDATE cases SET custom_progress=? WHERE id=?', (status, case['id']))
             if old:
                 record(db, case['id'], f'当前进度转换：{old} → {status}')
+        project_features.init(db)
+        db.execute(case_reading.SCHEMA)
+        db.execute("""CREATE TABLE IF NOT EXISTS case_reading_comments(
+            case_id INTEGER PRIMARY KEY REFERENCES cases(id), body TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS case_reading_stars(
+            case_id INTEGER PRIMARY KEY REFERENCES cases(id))""")
 
 def esc(value):
     return html.escape(str(value or ''), quote=True)
@@ -294,15 +323,18 @@ HEADER_SELECT_FILTERS = {'department': 'department', 'inventors': 'inventor', 't
                          'rating': 'rating'}
 BLANK_FILTER = '__blank__'
 BLANK_FILTER_LABELS = {BLANK_FILTER: '空白'}
+ATTACHMENT_FILTER_LABELS = {'交底书': '未上传交底书', '申请文件': '未上传申请文件'}
 HEADER_BLANK_FIELDS = {'filed_date': 'filed_blank', 'application_date': 'application_blank'}
-HEADER_FILTER_FIELDS = {'number': ('number',), 'assignee': ('assignee', 'assignees', 'assignee_blank'),
+HEADER_FILTER_FIELDS = {'number': ('number',), 'name': ('missing_attachment',),
+                        'assignee': ('assignee', 'assignees', 'assignee_blank'),
                         **{key: (*fields, HEADER_BLANK_FIELDS[key]) for key, fields in HEADER_DATE_FILTERS.items()},
                         **{key: (field,) for key, field in HEADER_SELECT_FILTERS.items()}}
 HEADER_FILTER_FIELDS['application_date'] += ('year',)
-HEADER_ONLY_FIELDS = ('name', 'assignee', 'assignees', 'assignee_blank', 'rating', *HEADER_BLANK_FIELDS.values(),
+HEADER_ONLY_FIELDS = ('name', 'missing_attachment', 'assignee', 'assignees', 'assignee_blank', 'rating', *HEADER_BLANK_FIELDS.values(),
                       *(field for fields in HEADER_DATE_FILTERS.values() for field in fields))
 LEDGER_FILTER_FIELDS = ('q', 'number', 'department', 'inventor', 'type', 'status', 'year', 'folder', 'group_value', *HEADER_ONLY_FIELDS)
-LEDGER_VIEW_FIELDS = (*LEDGER_FILTER_FIELDS, 'sort', 'order', 'group', 'management', 'page_size', 'page')
+LEDGER_VIEW_FIELDS = (*LEDGER_FILTER_FIELDS, 'branch', 'sort', 'order', 'group', 'management', 'page_size', 'page', 'display', 'reading_starred')
+CUSTOM_FILTER_FIELD = re.compile(r'filter_custom_[0-9]+')
 LEDGER_PAGE_SIZES = ('25', '50', '100', 'all')
 SHARED_CASE_ACTIONS = frozenset(('/save', '/ledger/save', '/stage', '/disclosure/save', '/memo/save', '/comparison',
                                  '/upload', '/attachment/final', '/deadline', '/toggle'))
@@ -316,11 +348,11 @@ WORKSPACE_ACTIONS = frozenset(('/folders/create', '/folders/rename', '/folders/d
                                '/cases/batch-edit', '/cases/batch-edit/apply')) | SHARED_CASE_ACTIONS
 CASE_GROUPS = {'year': '申请年份', 'inventor': '发明人', 'department': '部门'}
 FILTER_LABELS = {'q': '关键字', 'number': '案号', **CASE_GROUPS, 'type': '专利类型', 'status': '当前进度',
-                 'name': '案件名称', 'assignee': '处理人', 'assignees': '处理人', 'filed_from': '立案日起', 'filed_to': '立案日止',
+                 'name': '案件名称', 'missing_attachment': '缺少附件', 'assignee': '处理人', 'assignees': '处理人', 'filed_from': '立案日起', 'filed_to': '立案日止',
                  'application_from': '申请日起', 'application_to': '申请日止', 'rating': '评级',
                  'assignee_blank': '处理人', 'filed_blank': '立案日', 'application_blank': '申请日',
                  'group_value': '分组筛选'}
-STATUS_STYLE = dict(zip(PROGRESS_OPTIONS, ('wait', 'disclosure', 'claims', 'description', 'submitted')))
+STATUS_STYLE = dict(zip(PROGRESS_OPTIONS, ('wait', 'disclosure', 'claims', 'description', 'submitted', 'paused')))
 
 
 def person_names(value):
@@ -383,6 +415,14 @@ FOLDER_SUBTREE = '''
 '''
 
 
+def visible_case_attachments(db, folder_id):
+    return {tuple(row) for row in db.execute('''
+        SELECT DISTINCT a.case_id, a.category FROM attachments a
+        LEFT JOIN folder_hidden_attachments h ON h.folder_id=? AND h.attachment_id=a.id
+        WHERE a.category IN (?, ?) AND h.attachment_id IS NULL
+    ''', (folder_id, *ATTACHMENT_FILTER_LABELS))}
+
+
 def ledger_cases(db, query):
     folder = query.get('folder')
     if folder:
@@ -407,6 +447,10 @@ def ledger_cases(db, query):
     ratings = set(rating_filters(filter_values(query.get('rating'))))
     statuses = set(filter_values(query.get('status')))
     years = set(filter_values(query.get('year')))
+    missing = set(filter_values(query.get('missing_attachment'))) & ATTACHMENT_FILTER_LABELS.keys()
+    uploaded = visible_case_attachments(db, folder or 0) if missing else set()
+    custom_filters = [(custom_group_values(db, key), set(filter_values(query['filter_'+key])))
+                      for key in custom_ledger_columns(db) if query.get('filter_'+key)]
     group_value = query.get('group_value')
     group = ledger_groups(db).get(query.get('group')) if group_value else None
     if group_value and not group:
@@ -429,7 +473,10 @@ def ledger_cases(db, query):
             and (not query.get('type') or c['type'] == query['type'])
             and (not statuses or progress(c) in statuses)
             and (not ratings or ((c['rating'] or '').strip() or BLANK_FILTER) in ratings)
-            and (not years or (c['application_date'] or '')[:4] in years)]
+            and (not missing or any((c['id'], category) not in uploaded for category in missing))
+            and all(('='+values[c['id']] if values.get(c['id'], '').strip() else BLANK_FILTER) in selected
+                    for values, selected in custom_filters)
+            and (not years or ((c['application_date'] or '')[:4] or BLANK_FILTER) in years)]
 
 
 def final_application_files(db, folder_id):
@@ -455,11 +502,14 @@ def ledger_context(view):
 
 
 def submitted_view(fields):
-    return {key: fields['view_'+key] for key in (*LEDGER_VIEW_FIELDS, 'edit') if 'view_'+key in fields}
+    view = {key: fields['view_'+key] for key in (*LEDGER_VIEW_FIELDS, 'edit') if 'view_'+key in fields}
+    view.update({name[5:]: value for name, value in fields.items()
+                 if name.startswith('view_') and CUSTOM_FILTER_FIELD.fullmatch(name[5:])})
+    return view
 
 
 def case_view(fields):
-    return {key: fields[key] for key in ('folder', 'management') if fields.get(key)}
+    return {key: fields[key] for key in ('folder', 'management', 'branch') if fields.get(key)}
 
 
 def is_workspace(view):
@@ -647,13 +697,15 @@ def workspace_folders(db):
 
 
 def folder_navigation(folders, active, view):
+    branch = int(view.get('branch') or 0)
     by_parent = {}
     for folder in folders:
         by_parent.setdefault(folder['parent_id'], []).append(folder)
     first = {siblings[0]['id'] for siblings in by_parent.values()}
     last = {siblings[-1]['id'] for siblings in by_parent.values()}
-    links = [({'id': 0, 'name': '空间内全部案件', 'parent_id': None, 'case_count': 0}, 0)]
-    pending = [(folder, 0) for folder in reversed(by_parent.get(None, []))]
+    links = [] if branch else [({'id': 0, 'name': '空间内全部案件', 'parent_id': None, 'case_count': 0}, 0)]
+    roots = [folder for folder in folders if folder['id'] == branch] if branch else by_parent.get(None, [])
+    pending = [(folder, 0) for folder in reversed(roots)]
     while pending:
         folder, depth = pending.pop()
         links.append((folder, depth))
@@ -661,7 +713,7 @@ def folder_navigation(folders, active, view):
     items = []
     for folder, depth in links:
         folder_id, name = folder['id'], folder['name']
-        href = ledger_url({'management': '1'}, folder=folder_id)
+        href = ledger_url({'management': '1'}, folder=folder_id, branch=branch)
         current = ' aria-current="page"' if folder_id == active else ''
         rename_hint = (f' title="双击修改名称，长按拖动文件夹" aria-keyshortcuts="F2" aria-expanded="false" '
                        f'aria-controls="folder-rename-{folder_id}"') if folder_id else ''
@@ -684,20 +736,26 @@ def folder_navigation(folders, active, view):
                        f'<a href="/folders/organize?folder_id={folder_id}&amp;action=move">移动</a>'
                        f'<a href="/folders/organize?folder_id={folder_id}&amp;action=copy">复制</a>'
                        +''.join(controls)+f'<a class="folder-delete" href="/folders/delete?folder_id={folder_id}">删除</a>'
-                       '</div></details>'+folder_rename_form(folder_id, name, inline=True))
+                       '</div></details>'+folder_rename_form(folder_id, name, inline=True, branch=branch))
         indent = f' style="--folder-indent:{min(depth, 6)*12}px"' if depth else ''
         count = (f' data-count="{folder["case_count"]}" aria-label="{esc(name)}，{folder["case_count"]} 件案件"'
                  if folder_id else '')
         count_text = f'<span class="folder-count" aria-hidden="true">（{folder["case_count"]} 件）</span>' if folder_id else ''
-        parent = folder['parent_id'] or 0
+        parent = 0 if folder_id == branch else folder['parent_id'] or 0
         items.append(f'<li class="folder-entry" data-folder="{folder_id}" data-parent="{parent}"{indent}>{tree_control}'
                      f'<a class="folder-name" href="{href}"{current}{rename_hint}{count}>'
                      f'<span class="folder-label">{esc(name)}</span>{count_text}</a>{actions}</li>')
+    create_label = '新建子文件夹' if branch else '新建文件夹'
+    create_context = hidden_fields({'parent_id': branch, 'view_branch': branch}) if branch else ''
     return ('<section class="folder-navigation" aria-labelledby="folder-navigation-title">'
-            '<h2 id="folder-navigation-title">案件文件夹</h2>'
-            '<details class="folder-create"><summary class="button">＋ 新建文件夹</summary><form action="/folders/create" method="post">'
-            '<label>文件夹名称<input name="folder_name" maxlength="80" required></label><button>创建文件夹</button></form></details>'
-            +'<nav aria-label="案件文件夹"><ul>'+''.join(items)+'</ul></nav>'
+            '<div class="folder-search" hidden><input type="search" aria-label="搜索文件夹" placeholder="输入文件夹名称" '
+            'autocomplete="off" aria-controls="workspace-folder-tree"></div>'
+            '<div class="folder-navigation-heading"><h2 id="folder-navigation-title">案件文件夹</h2>'
+            f'<details class="folder-create"><summary class="button button-secondary" aria-label="{create_label}" title="{create_label}">＋</summary>'
+            f'<form action="/folders/create" method="post">{create_context}'
+            '<label>文件夹名称<input name="folder_name" maxlength="80" required></label><button>创建文件夹</button></form></details></div>'
+            '<p class="folder-search-empty muted" role="status" hidden>没有找到匹配的文件夹。</p>'
+            +'<nav id="workspace-folder-tree" aria-label="案件文件夹"><ul>'+''.join(items)+'</ul></nav>'
             +'<form id="folder-order-form" action="/folders/reorder" method="post" hidden>'
             +ledger_context(view)+hidden_fields({'drag_source': '', 'drag_target': '', 'drop_position': ''})
             +'</form></section>')
@@ -778,6 +836,67 @@ def folder_paths(folders):
     return paths
 
 
+def workspace_folder_url(layout='list', folder_id=None):
+    query = urlencode({key: value for key, value in
+                       {'layout': layout if layout == 'cards' else '', 'folder': folder_id}.items() if value})
+    return '/workspace/folders'+('?' + query if query else '')
+
+
+def workspace_view_switch(layout, folder_id=None):
+    choices = (
+        ('list', '文件夹列表', workspace_folder_url('list', folder_id)),
+        ('cards', '文件夹卡片', workspace_folder_url('cards', folder_id)),
+        ('cases', '案件列表', '/workspace'),
+    )
+    links = []
+    for key, label, url in choices:
+        current = ' aria-current="page"' if key == layout else ''
+        links.append(f'<a href="{esc(url)}"{current}>{label}</a>')
+    return '<nav class="workspace-view-switch" aria-label="工作空间视图">'+''.join(links)+'</nav>'
+
+
+def workspace_folder_page(folders, layout, folder_id):
+    by_id = {row['id']: row for row in folders}
+    folder = by_id.get(folder_id)
+    if folder_id and not folder:
+        raise LookupError('案件文件夹不存在')
+    children = {}
+    for row in folders:
+        children.setdefault(row['parent_id'], []).append(row)
+    breadcrumbs = []
+    current = folder
+    while current:
+        breadcrumbs.append(f'<a href="{esc(workspace_folder_url(layout, current["id"]))}">{esc(current["name"])}</a>')
+        current = by_id.get(current['parent_id'])
+    breadcrumbs.append(f'<a href="{esc(workspace_folder_url(layout))}">全部文件夹</a>')
+    path = ('<nav class="workspace-folder-path" aria-label="当前目录">'+' / '.join(reversed(breadcrumbs))+'</nav>'
+            if folder else '')
+    items = []
+    for row in children.get(folder_id, []):
+        cid = row['id']
+        child_count = len(children.get(cid, []))
+        target = ledger_url({'management': '1'}, folder=cid, branch=cid)
+        name = (f'<a class="workspace-folder-name" href="{esc(target)}">'
+                f'<span aria-hidden="true"></span>{esc(row["name"])}</a>')
+        count = row['case_count']
+        action = f'<a href="{esc(target)}" aria-label="查看{esc(row["name"])}的案件">查看案件</a>'
+        if layout == 'cards':
+            items.append(f'<li class="workspace-folder-card">{name}<p>{child_count} 个子文件夹 · {count} 件案件</p>{action}</li>')
+        else:
+            items.append(f'<tr><th scope="row">{name}</th><td>{child_count}</td><td>{count}</td><td>{action}</td></tr>')
+    if not items:
+        content = ('<p class="muted">此处暂无子文件夹。</p>' if folder else
+                   '<p class="muted">此处暂无文件夹。可切换到案件列表创建文件夹。</p>')
+    elif layout == 'cards':
+        content = '<ul class="workspace-folder-cards">'+''.join(items)+'</ul>'
+    else:
+        content = ('<div class="scroll"><table class="workspace-folder-table"><thead><tr>'
+                   '<th scope="col">名称</th><th scope="col">子文件夹</th><th scope="col">案件数</th>'
+                   '<th scope="col">操作</th></tr></thead><tbody>'+''.join(items)+'</tbody></table></div>')
+    return ('<section class="workspace-folder-overview"><div class="workspace-folder-toolbar">'
+            +workspace_view_switch(layout, folder_id)+path+'</div>'+content+'</section>')
+
+
 def folder_organize_page(db, folder, action):
     title = '移动文件夹' if action == 'move' else '复制文件夹'
     blocked = {folder['id'], *folder_descendants(db, folder['id'])}
@@ -839,12 +958,13 @@ def organize_folder(db, folder_id, parent_id, action):
     return copied_root
 
 
-def folder_rename_form(folder_id, name, error='', *, inline=False):
+def folder_rename_form(folder_id, name, error='', *, inline=False, branch=0):
     message = f'<p class="overdue" role="alert">{esc(error)}</p>' if error else ''
     attributes = f' id="folder-rename-{folder_id}" class="folder-rename-inline" hidden' if inline else ''
     cancel = ('<button type="button" class="button-secondary">取消</button>' if inline
               else f'<a href="/workspace?folder={folder_id}">取消</a>')
     form = (f'<form method="post" action="/folders/rename"{attributes}>'
+            +(hidden_fields({'view_branch': branch}) if branch else '')+
             f'<input type="hidden" name="folder_id" value="{folder_id}">'
             f'<label>文件夹名称<input name="folder_name" value="{esc(name)}" maxlength="80" required></label>'
             f'<div><button type="submit">保存名称</button> {cancel}</div></form>')
@@ -873,7 +993,7 @@ def folder_transfer_page(folders, active, cases, view):
     hint = '也可直接创建一个文件夹。' if options else '还没有可选的目标文件夹，请输入新文件夹名称。'
     back = esc(ledger_url(view))
     source = (f'<p>来源 · {esc(paths[active])}</p>'
-              '<p class="muted">选择移动时，所选案件会从来源文件夹及其子文件夹移出，并加入目标文件夹。</p>'
+              '<p class="muted">选择移动时，所选案件会从来源分支移出并加入目标文件夹。跨分支移动也会清理来源上级的重复归档。</p>'
               if active in paths else '')
     return (f'<section class="folder-destination"><p>已选 <strong>{len(cases)}</strong> 件案件。{hint}</p>{source}'
             f'<details><summary>查看所选案件</summary><ul>{items}</ul></details>'
@@ -1232,36 +1352,124 @@ def attachment_import_manifest(ready):
 
 
 def record_case_attachment(db, cid, comp, category, name, stored):
-    db.execute('''INSERT INTO attachments(case_id,comparison_id,category,name,stored,created)
-                  VALUES(?,?,?,?,?,?)''', (cid, comp, category, name, stored, now()))
+    attach_id = db.execute('''INSERT INTO attachments(case_id,comparison_id,category,name,stored,created)
+                  VALUES(?,?,?,?,?,?)''', (cid, comp, category, name, stored, now())).lastrowid
     record(db, cid, '上传'+category+'：'+name)
+    return attach_id
 
 
-def filter_conditions(view):
-    active = [(key, label, view[key]) for key, label in FILTER_LABELS.items() if view.get(key)]
+def filter_conditions(view, custom_columns):
+    labels = {**FILTER_LABELS, **{'filter_'+key: label for key, label in custom_columns.items()}}
+    active = [(key, label, view[key]) for key, label in labels.items() if view.get(key)]
     if not active:
         return ''
     links = []
     for key, label, value in active:
-        values = filter_values(value) if key in ('department', 'rating', 'status', 'assignees', 'inventor', 'year') else (value,)
+        values = filter_values(value)
         for item in values:
             remaining = tuple(choice for choice in values if choice != item)
             href = esc(ledger_url(view, **{key: remaining}))
             display = '空白' if item == BLANK_FILTER or key == 'assignee_blank' or key in HEADER_BLANK_FIELDS.values() else item
+            if CUSTOM_FILTER_FIELD.fullmatch(key) and item.startswith('='):
+                display = item[1:]
             links.append(f'<a href="{href}" aria-label="移除筛选 {esc(label)}：{esc(display)}">{esc(label)}：{esc(display)} <span aria-hidden="true">×</span></a>')
-    reset = esc(ledger_url(view, **dict.fromkeys(FILTER_LABELS, '')))
+    reset = esc(ledger_url(view, **dict.fromkeys(labels, '')))
     return ('<nav class="filter-conditions" aria-label="已选筛选条件"><span>已选条件</span>'
             + ''.join(links)+f'<a class="clear-filters" href="{reset}">清除筛选</a></nav>')
 
 
-def filter_checklist(name, label, values, selected):
+def filter_checklist(name, label, values, selected, *, labels=BLANK_FILTER_LABELS):
     options = []
     for value in values:
         checked = ' checked' if value in selected else ''
-        display = BLANK_FILTER_LABELS.get(value, value)
+        display = labels.get(value, value)
         options.append(f'<label><input type="checkbox" name="{name}" value="{esc(value)}"{checked}>'
                        f'<span>{esc(display)}</span></label>')
-    return f'<fieldset class="department-options" aria-label="{label}">'+''.join(options)+'</fieldset>'
+    return f'<fieldset class="department-options" aria-label="{esc(label)}">'+''.join(options)+'</fieldset>'
+
+
+def searchable_filter(checklist, label, placeholder):
+    return ('<div class="searchable-filter"><input type="search" data-filter-search '
+            f'aria-label="快速查找{esc(label)}" placeholder="{esc(placeholder)}" autocomplete="off" hidden>'
+            +checklist+f'<p class="muted" data-filter-search-empty hidden>没有匹配的{esc(label)}</p></div>')
+
+
+def ledger_facets(db, view, rows, custom_columns, custom_values):
+    fields = [
+        ('year', '申请年份', lambda case: ((case['application_date'] or '')[:4] or BLANK_FILTER,)),
+        ('type', '专利类型', lambda case: (case['type'],)),
+        ('department', '部门', lambda case: (canonical_department(case['department']) or BLANK_FILTER,)),
+        ('status', '当前进度', lambda case: (progress(case),)),
+        ('rating', '评级', lambda case: (case['rating'] or BLANK_FILTER,)),
+        ('inventor', '发明人', lambda case: person_names(case['inventors']) or (BLANK_FILTER,)),
+        ('assignees', '处理人', lambda case: person_names(case['assignee']) or (BLANK_FILTER,)),
+    ]
+    for column, label in custom_columns.items():
+        def custom_value(case, column=column):
+            value = custom_values.get(case['id'], {}).get(column, '')
+            return ('='+value if value.strip() else BLANK_FILTER,)
+        fields.append(('filter_'+column, label, custom_value))
+
+    parts = []
+    path = '/workspace' if view.get('management') == '1' else '/'
+    for field_name, label, values_for_case in fields:
+        keys = (field_name, 'assignee_blank') if field_name == 'assignees' else (field_name,)
+        selected = assignee_filters(view) if field_name == 'assignees' else filter_values(view.get(field_name))
+        other_filters = {key: value for key, value in view.items() if key not in keys}
+        candidates = ledger_cases(db, other_filters) if selected else rows
+        counts = Counter(value for case in candidates for value in values_for_case(case))
+        for value in selected:
+            counts.setdefault(value, 0)
+        if field_name == 'year':
+            options = sorted(counts, key=lambda value: (value != BLANK_FILTER, value), reverse=True)
+        elif field_name == 'rating':
+            options = [value for value in (*reversed(RATINGS), BLANK_FILTER) if value in counts]
+        else:
+            options = sorted(counts, key=lambda value: (value == BLANK_FILTER, -counts[value], value.casefold()))
+        maximum = max(counts.values(), default=1) or 1
+        inputs = []
+        kind = 'radio' if field_name == 'type' else 'checkbox'
+        for value in options:
+            display = '空白' if value == BLANK_FILTER else value.removeprefix('=') if field_name.startswith('filter_') else value
+            checked = ' checked' if value in selected else ''
+            count = counts[value]
+            inputs.append(
+                f'<label><input type="{kind}" name="{field_name}" value="{esc(value)}"{checked}>'
+                f'<span class="facet-value">{esc(display)}</span>'
+                f'<progress aria-hidden="true" value="{count}" max="{maximum}"></progress>'
+                f'<span class="facet-count" aria-label="{count} 件">{count}</span></label>'
+            )
+        options_html = f'<fieldset class="facet-options" aria-label="{esc(label)}">'+''.join(inputs)+'</fieldset>'
+        if len(options) > 18:
+            options_html = searchable_filter(options_html, label, '输入关键词查找')
+        clear = f'<a href="{esc(ledger_url(other_filters))}">清除此栏</a>' if selected else ''
+        controls = (f'<form action="{path}" method="get">'+hidden_fields({key: value for key, value in other_filters.items()
+                     if key != 'management' and value})+options_html+
+                    f'<div class="facet-actions"><button>应用筛选</button>{clear}</div></form>')
+        count_label = f'<span class="facet-selected">已选 {len(selected)}</span>' if selected else ''
+        parts.append(f'<details class="ledger-facet" data-facet="{field_name}"><summary>{esc(label)}{count_label}</summary>'
+                     +(controls if options else '<p class="muted">暂无可统计的案件。</p>')+'</details>')
+    return ('<aside class="ledger-facets" aria-label="栏目统计"><div class="ledger-facet-heading"><h2>栏目统计</h2>'
+            '<button type="button" class="button-secondary" id="ledger-facet-toggle" '
+            'aria-controls="ledger-facet-content" aria-expanded="true" hidden>收起</button></div>'
+            '<div id="ledger-facet-content">'+''.join(parts)+'</div></aside>'
+            '<div class="ledger-facet-resizer" role="separator" tabindex="0" aria-orientation="vertical" '
+            'aria-label="调整栏目统计栏宽度" aria-controls="ledger-facet-content" aria-valuemin="190" aria-valuemax="500" '
+            'title="左右拖动调整统计栏宽度" hidden></div>')
+
+
+def custom_filter_picker(key, label, values, view):
+    name = 'filter_'+key
+    selected = filter_values(view.get(name))
+    options = {'='+value for value in values if value.strip()}
+    if is_pct_column(label):
+        options.update('='+value for value in PCT_OPTIONS if value)
+    options.update(value for value in selected if value.startswith('='))
+    labels = {BLANK_FILTER: '空白', **{value: value[1:] for value in options}}
+    checklist = filter_checklist(name, label, (BLANK_FILTER, *sorted(options, key=str.casefold)), selected, labels=labels)
+    if label == '技术类别':
+        return searchable_filter(checklist, label, '输入类别名称查找')
+    return checklist
 
 
 def department_picker(departments, selected, *, collapsible=False):
@@ -1279,9 +1487,7 @@ def person_picker(field_name, label, names, selected):
     checklist = filter_checklist(field_name, label, options, selected)
     if field_name != 'inventor':
         return checklist
-    return ('<div class="inventor-picker"><input type="search" data-inventor-search '
-            'aria-label="快速查找发明人" placeholder="输入姓名查找" autocomplete="off" hidden>'
-            +checklist+'<p class="muted" data-inventor-empty hidden>没有匹配的发明人</p></div>')
+    return searchable_filter(checklist, label, '输入姓名查找')
 
 
 def assignee_picker(names, view):
@@ -1295,6 +1501,8 @@ def blankable_filter(key, view, years=()):
     if key == 'application_date':
         selected = filter_values(view.get('year'))
         options = sorted(set(years).union(year for year in selected if re.fullmatch(r'[0-9]{4}', year)), reverse=True)
+        if BLANK_FILTER in selected:
+            options.append(BLANK_FILTER)
         controls = ('<div>申请年份（可多选）</div>'+filter_checklist('year', '申请年份', options, selected)
                     if options else '')
     else:
@@ -1328,16 +1536,25 @@ def sidebar_extra_filters(view, date_years, assignee_names):
     return ''.join(sections)
 
 
-def header_filter_dialogs(view, choices, date_years):
+def header_filter_fields(key):
+    return ('filter_'+key,) if key.startswith('custom_') else HEADER_FILTER_FIELDS.get(key, ())
+
+
+def header_filter_dialogs(view, choices, date_years, columns, custom_choices):
     dialogs = []
     path = '/workspace' if is_workspace(view) and view.get('management') == '1' else '/'
-    for key, label in LEDGER_COLUMNS:
-        if key not in HEADER_FILTER_FIELDS:
+    for key, label in columns:
+        fields = header_filter_fields(key)
+        if not fields:
             continue
-        fields = HEADER_FILTER_FIELDS[key]
         dialog_id = f'column-filter-{key}'
         hidden = hidden_fields({name: value for name, value in view.items() if value and name not in (*fields, 'management')})
-        if key in HEADER_BLANK_FIELDS:
+        if key == 'name':
+            controls = filter_checklist('missing_attachment', '缺少附件', ATTACHMENT_FILTER_LABELS,
+                                        filter_values(view.get('missing_attachment')), labels=ATTACHMENT_FILTER_LABELS)
+        elif key in custom_choices:
+            controls = custom_filter_picker(key, label, custom_choices[key], view)
+        elif key in HEADER_BLANK_FIELDS:
             controls = blankable_filter(key, view, date_years.get(key, ()))
         elif key == 'department':
             controls = department_picker(choices['department'], view.get('department'))
@@ -1368,7 +1585,7 @@ def header_filter_dialogs(view, choices, date_years):
             url = esc(ledger_url(view, number=PENDING_NUMBER))
             pending = f'<a href="{url}">只看待补录</a>'
         dialogs.append(f'<dialog id="{dialog_id}" class="column-filter-dialog" aria-labelledby="{dialog_id}-title">'
-                       f'<h2 id="{dialog_id}-title">筛选{label}</h2><form method="get" action="{path}">{hidden}'
+                       f'<h2 id="{dialog_id}-title">筛选{esc(label)}</h2><form method="get" action="{path}">{hidden}'
                        f'<div class="column-filter-fields">{controls}</div><div class="column-filter-actions">'
                        f'<button type="submit">应用筛选</button><button class="button-secondary" type="button" '
                        f'data-close-filter>取消</button>{pending}{clear}</div></form></dialog>')
@@ -1577,6 +1794,7 @@ def group_navigation(rows, view, groups, values):
     return body+'<div class="case-groups">'+(''.join(links) or '<span>当前结果没有可分组的值</span>')+'</div>'
 
 
+
 def group_settings(db, view):
     context = ledger_context(view)
     sources = [('year', '申请年份'), *ledger_columns(db)]
@@ -1643,8 +1861,9 @@ def ledger_header(query, sort, direction, selectable, columns, hidden, paginated
         aria = f' aria-sort="{"ascending" if direction == "asc" else "descending"}"' if active else ''
         action = {'asc': f'按{label}升序排序', 'desc': f'按{label}降序排序', 'none': f'取消按{label}排序'}[next_direction]
         filter_button = ''
-        if key in HEADER_FILTER_FIELDS:
-            filtered = any(query.get(name) for name in HEADER_FILTER_FIELDS[key])
+        filter_fields = header_filter_fields(key)
+        if filter_fields:
+            filtered = any(query.get(name) for name in filter_fields)
             filter_label = f'筛选{label}'+('（已启用）' if filtered else '')
             filter_class = ' is-filtered' if filtered else ''
             filter_button = (f'<button type="button" class="column-filter{filter_class}" aria-haspopup="dialog" '
@@ -1665,6 +1884,7 @@ def ledger_header(query, sort, direction, selectable, columns, hidden, paginated
 SAVE_NOTICE_ACTIONS = frozenset((
     '/save', '/ledger/save', '/stage', '/disclosure/save', '/memo/save', '/comparison',
     '/oa/save', '/oa/case/save', '/personal-projects/save', '/personal-work/save',
+    '/patent-research/save', '/patent-research/move',
     '/folders/rename', '/folders/transfer', '/ledger/groups/save',
 ))
 
@@ -1677,19 +1897,41 @@ SIDEBAR_STATE_SCRIPT = '''
     const sidebarKey = root.dataset.ledgerSidebarKey;
     const treeKey = root.dataset.ledgerFolderKey;
     const rows = Array.from(sidebar.querySelectorAll('.folder-entry'));
+    const rowsById = new Map(rows.map(row => [row.dataset.folder, row]));
+    const searchBox = sidebar.querySelector('.folder-search');
+    const search = searchBox?.querySelector('input');
+    const noMatches = sidebar.querySelector('.folder-search-empty');
     const panels = sidebar.querySelectorAll('[data-sidebar-panel]');
     let collapsedFolders = new Set();
 
     function renderTree() {
+        const normalize = value => value.normalize('NFKC').toLocaleLowerCase();
+        const query = normalize(search?.value.trim() || '');
+        const matches = new Set();
+        const openPaths = new Set();
+        if (query) {
+            for (const row of rows) {
+                if (row.dataset.folder === '0' || !normalize(row.querySelector('.folder-label').textContent).includes(query)) continue;
+                matches.add(row.dataset.folder);
+                let parent = rowsById.get(row.dataset.parent);
+                while (parent && parent.dataset.folder !== '0' && !openPaths.has(parent.dataset.folder)) {
+                    matches.add(parent.dataset.folder);
+                    openPaths.add(parent.dataset.folder);
+                    parent = rowsById.get(parent.dataset.parent);
+                }
+            }
+        }
+        if (noMatches) noMatches.hidden = !query || matches.size > 0;
         const hiddenFolders = new Set();
         for (const row of rows) {
             const {folder, parent} = row.dataset;
-            row.hidden = hiddenFolders.has(parent) || collapsedFolders.has(parent);
+            row.hidden = query ? !matches.has(folder) : hiddenFolders.has(parent) || collapsedFolders.has(parent);
             if (row.hidden) hiddenFolders.add(folder);
             const toggle = row.querySelector('.folder-branch-toggle');
             if (!toggle) continue;
-            const expanded = !collapsedFolders.has(folder);
+            const expanded = query ? openPaths.has(folder) : !collapsedFolders.has(folder);
             toggle.hidden = false;
+            toggle.disabled = Boolean(query);
             toggle.setAttribute('aria-expanded', String(expanded));
             const name = row.querySelector('.folder-label').textContent;
             toggle.setAttribute('aria-label', (expanded ? '收起' : '展开') + '子文件夹 ' + name);
@@ -1709,6 +1951,14 @@ SIDEBAR_STATE_SCRIPT = '''
         }
     }
     restoreSidebar();
+    if (searchBox) {
+        searchBox.hidden = false;
+        search.addEventListener('input', renderTree);
+    }
+    const create = sidebar.querySelector('.folder-create');
+    create?.addEventListener('toggle', () => {
+        if (create.open) create.querySelector('input[name="folder_name"]').focus();
+    });
     for (const row of rows) {
         row.querySelector('.folder-branch-toggle')?.addEventListener('click', () => {
             const id = row.dataset.folder;
@@ -1750,6 +2000,9 @@ def page(title, body, ledger=False, active_nav='', account=None, *, show_heading
                 const width = Number(savedSidebar('.sidebar-width'));
                 if (width > 0) root.style.setProperty('--saved-ledger-sidebar-width', Math.max(220, Math.min(520, width)) + 'px');
                 if (savedSidebar('.sidebar-collapsed') === '1') root.classList.add('ledger-sidebar-collapsed');
+                if (localStorage.getItem(sidebarKey + '.facets-collapsed') === '1') root.classList.add('ledger-facets-collapsed');
+                const facetsWidth = Number(localStorage.getItem(sidebarKey + '.facets-width'));
+                if (facetsWidth > 0) root.style.setProperty('--saved-ledger-facets-width', Math.max(190, Math.min(500, facetsWidth)) + 'px');
                 if (localStorage.getItem(prefix + '.ledger-column-widths') ||
                     localStorage.getItem(prefix + '.ledger-column-order')) {{
                     root.classList.add('ledger-restoring-columns');
@@ -1760,11 +2013,17 @@ def page(title, body, ledger=False, active_nav='', account=None, *, show_heading
             }}
         }})();
         </script>'''
-    items = [('/', '案件总览', 'ledger'), ('/workspace', '工作空间', 'workspace'),
-             ('/literature', '专利文献库', 'literature'), ('/oa', 'OA 管理', 'oa'), ('/personal-projects', '个人项目', 'personal-projects'),
+    company_items = [('/', '案件总览', 'ledger'), (workspace_folder_url(), '工作空间', 'workspace')]
+    items = [('/literature', '专利文献库', 'literature'), ('/patent-notes/', '专利留痕', 'patent-research'),
+             ('/oa', 'OA 管理', 'oa'), ('/personal-projects', '项目管理', 'personal-projects'),
              ('/personal-work', '个人工作', 'personal-work')]
-    nav = ''.join(f'<a href="{url}"'+(' aria-current="page"' if key == active_nav else '')+f'>{label}</a>'
-                  for url, label, key in items)
+    def nav_links(links):
+        return ''.join(f'<a data-return-view="{key}" href="{url}"'+(' aria-current="page"' if key == active_nav else '')+f'>{label}</a>'
+                       for url, label, key in links)
+    company_active = ' is-active' if active_nav in ('ledger', 'workspace') else ''
+    company_label = {'ledger': '案件总览', 'workspace': '工作空间'}.get(active_nav, '公司专利')
+    nav = (f'<details class="company-patent-nav{company_active}"><summary title="公司专利菜单">{company_label}</summary>'
+           '<div class="company-patent-menu">'+nav_links(company_items)+'</div></details>'+nav_links(items))
     account_controls = ''
     if account:
         account_controls = f'''<form class="account-controls" method="post" action="/logout">
@@ -1778,6 +2037,78 @@ def page(title, body, ledger=False, active_nav='', account=None, *, show_heading
     heading = f'<h1{heading_class}>{esc(title)}</h1>'
     header = f'''<header class="workspace-header"><a class="workspace-brand" href="/">专利工作台</a>
     <nav class="workspace-nav" aria-label="主导航">{nav}</nav><a class="backup-link" href="/backup">完整备份</a>{account_controls}</header>'''
+    body += f'<script data-active-view="{esc(active_nav)}">'+'''
+    (() => {
+        const activeView = document.currentScript.dataset.activeView;
+        const menu = document.querySelector('.company-patent-nav');
+        document.addEventListener('click', event => {
+            if (menu.open && !menu.contains(event.target)) menu.open = false;
+        });
+        menu.addEventListener('keydown', event => {
+            if (event.key !== 'Escape' || !menu.open) return;
+            menu.open = false;
+            menu.querySelector('summary').focus();
+        });
+        const account = document.body.dataset.account;
+        if (!account) return;
+        const paths = {
+            ledger: ['/'],
+            workspace: ['/workspace', '/workspace/folders'],
+            oa: ['/oa'],
+            'personal-projects': ['/personal-projects'],
+            'personal-work': ['/personal-work'],
+        };
+        const key = view => 'patent-desk.' + account + '.last-view.' + view;
+        function rememberView() {
+            const url = new URL(location.href);
+            if (!paths[activeView]?.includes(url.pathname)) return;
+            if (activeView !== 'ledger' && activeView !== 'workspace' &&
+                (url.searchParams.has('edit') || url.searchParams.has('new'))) return;
+            for (const name of ['saved', 'restore', 'edit', 'row', 'focus', 'new', 'files', 'report', 'column_notice', 'batch_updated']) {
+                url.searchParams.delete(name);
+            }
+            if (activeView === 'oa') {
+                for (const name of ['target', 'case', 'oa_case']) url.searchParams.delete(name);
+            }
+            const table = document.getElementById('ledger-table');
+            if (table) {
+                const sort = table.querySelector('th[data-column][aria-sort]');
+                url.searchParams.set('sort', sort?.dataset.column || 'none');
+                if (sort) url.searchParams.set('order', sort.getAttribute('aria-sort') === 'descending' ? 'desc' : 'asc');
+                else url.searchParams.delete('order');
+                const size = document.querySelector('.ledger-page-sizes [aria-current="true"]');
+                if (size) url.searchParams.set('page_size', size.value);
+            }
+            try { localStorage.setItem(key(activeView), url.pathname + url.search); } catch {}
+        }
+        const links = Array.from(document.querySelectorAll('[data-return-view]'), link => [link, link.getAttribute('href')]);
+        function restoreNavLinks() {
+            for (const [link, fallback] of links) {
+                const view = link.dataset.returnView;
+                try {
+                    const saved = localStorage.getItem(key(view));
+                    const url = saved && new URL(saved, location.origin);
+                    if (url && url.origin === location.origin && paths[view].includes(url.pathname)) {
+                        if (view === 'workspace') url.searchParams.set('restore', '1');
+                        link.href = url.pathname + url.search;
+                    } else {
+                        link.href = fallback;
+                    }
+                } catch {}
+            }
+        }
+        rememberView();
+        restoreNavLinks();
+        window.addEventListener('pagehide', rememberView);
+        window.addEventListener('pageshow', restoreNavLinks);
+        for (const [link] of links) {
+            link.addEventListener('click', () => {
+                rememberView();
+                restoreNavLinks();
+            });
+        }
+    })();
+    </script>'''
     if case_detail:
         header = f'<div id="case-detail-top" class="case-detail-top">{header}{heading}</div>'
         heading = ''
@@ -1874,6 +2205,7 @@ class PatentServer(ThreadingHTTPServer):
             self.accounts = AccountStore(data_root / '.accounts')
             self.ready_data = set()
             self.init_lock = threading.Lock()
+            self.notes_runtimes = {}
         except BaseException:
             self.server_close()
             raise
@@ -1885,6 +2217,17 @@ class PatentServer(ThreadingHTTPServer):
                 init(directory)
                 self.ready_data.add(directory)
         return directory
+
+    def notes_runtime(self, directory):
+        with self.init_lock:
+            if directory not in self.notes_runtimes:
+                self.notes_runtimes[directory] = NotesRuntime(directory / 'patent-notes')
+            return self.notes_runtimes[directory]
+
+    def server_close(self):
+        super().server_close()
+        for runtime in getattr(self, 'notes_runtimes', {}).values():
+            runtime.close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2009,7 +2352,9 @@ class Handler(BaseHTTPRequestHandler):
                     destinations.append(destination)
                     with archive.open(info) as source, destination.open('xb') as output:
                         shutil.copyfileobj(source, output)
-                    record_case_attachment(db, cid, None, category, name, stored)
+                    aid = record_case_attachment(db, cid, None, category, name, stored)
+                    if category=='申请文件':
+                        self.prepare_reading_upload(db,cid,aid,False)
             db.execute('DELETE FROM attachment_imports WHERE token=?', (token,))
             db.commit()
         except Exception as error:
@@ -2021,6 +2366,7 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(error, (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError)):
                 raise ValueError('无法读取或保存 ZIP 中的附件，请检查压缩包后重试') from error
             raise
+        self.start_reading_jobs()
         try:
             staged.unlink(missing_ok=True)
         except OSError:
@@ -2128,10 +2474,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.authorize():
             return
+        if path == '/patent-notes':
+            self.redirect('/patent-notes/')
+            return
+        if path.startswith('/patent-notes/'):
+            self.serve_notes()
+            return
         try:
             self.get()
         except (ValueError, LookupError) as e:
             self.send(self.render_page('无法完成', f'<section>{esc(e)} <a href="/">返回台账</a></section>'), status=404)
+
+    def serve_notes(self):
+        NotesHandler.handle(self, self.server.notes_runtime(self.data_dir),
+                            form_token(self.session_token()), self.account['storage_key'])
 
     def get(self):
         u = urlsplit(self.path)
@@ -2146,11 +2502,26 @@ class Handler(BaseHTTPRequestHandler):
             for key in ('status', 'inventor'):
                 if key in params:
                     q[key] = tuple(dict.fromkeys(params[key]))
-        for key in ('assignees', 'year', 'view_assignees', 'view_status', 'view_inventor', 'view_year'):
+        for key in ('assignees', 'year', 'missing_attachment', 'view_assignees', 'view_status', 'view_inventor',
+                    'view_year', 'view_missing_attachment'):
             if key in params:
                 q[key] = tuple(dict.fromkeys(params[key]))
+        for key, values in params.items():
+            if CUSTOM_FILTER_FIELD.fullmatch(key.removeprefix('view_')):
+                q[key] = tuple(dict.fromkeys(values))
         with connect(self.data_dir) as db:
-            if u.path == '/workspace/folder-counts':
+            if hasattr(self, 'configure_reading_context'):
+                self.configure_reading_context(db)
+            if u.path == '/workspace/folders':
+                layout = 'cards' if q.get('layout') == 'cards' else 'list'
+                folder_id = int(q.get('folder') or 0) or None
+                folders = workspace_folders(db)
+                if q.get('restore') == '1' and folder_id and not any(row['id'] == folder_id for row in folders):
+                    self.redirect(workspace_folder_url(layout))
+                    return
+                self.send(self.render_page('工作空间', workspace_folder_page(folders, layout, folder_id),
+                                           active_nav='workspace'))
+            elif u.path == '/workspace/folder-counts':
                 counts = {folder['id']: folder['case_count'] for folder in workspace_folders(db)}
                 self.send(json.dumps(counts), 'application/json; charset=utf-8')
             elif u.path == '/manage':
@@ -2165,7 +2536,17 @@ class Handler(BaseHTTPRequestHandler):
                 folder_id = int(q.get('folder') or 0)
                 folder = next((item for item in folders if item['id'] == folder_id), None)
                 if folder_id and not folder:
+                    if management and q.get('restore') == '1':
+                        self.redirect(workspace_folder_url())
+                        return
                     raise LookupError('案件文件夹不存在')
+                if folder and q.get('branch'):
+                    branch = int(q['branch'])
+                    if folder_id != branch and folder_id not in folder_descendants(db, branch):
+                        branch = folder_id
+                    q['branch'] = str(branch)
+                else:
+                    q.pop('branch', None)
                 title = ('个人工作空间' if management else '案件总览') if not folder else '工作空间 · '+folder['name']
                 workspace_mode = management or bool(folder)
                 groups = ledger_groups(db)
@@ -2174,21 +2555,43 @@ class Handler(BaseHTTPRequestHandler):
                     q.pop('group_value', None)
                 rows = ledger_cases(db, q)
                 columns = ledger_columns(db)
+                custom_columns = {key: label for key, label in columns if key.startswith('custom_')}
                 hidden_columns = hidden_ledger_columns(db)
                 custom_values = {}
                 if len(columns) > len(LEDGER_COLUMNS):
                     for value in db.execute('SELECT * FROM ledger_custom_values'):
                         custom_values.setdefault(value['case_id'], {})[f'custom_{value["column_id"]}'] = value['value']
-                filter_cases = ledger_cases(db, {'management': '1'} if workspace_mode else {})
+                filter_cases = ledger_cases(db, {'folder': branch} if q.get('branch') else
+                                            {'management': '1'} if workspace_mode else {})
+                custom_choices = {key: set() for key in custom_columns}
+                for case in filter_cases:
+                    for key, value in custom_values.get(case['id'], {}).items():
+                        custom_choices[key].add(value)
+                custom_view = {key: q[key] for key in ('filter_'+column for column in custom_columns) if q.get(key)}
                 preferences = dict(db.execute('SELECT name, value FROM ledger_preferences'))
+                display = q.get('display',preferences.get('display','list'))
+                if display=='reading':
+                    q['display'] = 'reading'
+                    if q.get('reading_starred')=='1':
+                        starred = {row[0] for row in db.execute('SELECT case_id FROM case_reading_stars')}
+                        rows = [row for row in rows if row['id'] in starred]
+                elif 'display' in q:
+                    q['display'] = 'list'
+                    q.pop('reading_starred',None)
                 sort = q.get('sort', preferences.get('sort'))
                 order = q.get('order') if 'sort' in q else preferences.get('order')
                 direction = 'desc' if order == 'desc' else 'asc'
                 edit_mode = q.get('edit') == '1'
                 edit_row = q.get('row') if edit_mode else None
                 sort_inputs = '<input type="hidden" name="edit" value="1">' if edit_mode else ''
+                if 'display' in q:
+                    sort_inputs += hidden_fields({'display':q['display']})
+                if q.get('reading_starred')=='1':
+                    sort_inputs += hidden_fields({'reading_starred':'1'})
                 if q.get('group'):
                     sort_inputs += hidden_fields({key: q[key] for key in ('group', 'group_value') if q.get(key)})
+                if q.get('branch'):
+                    sort_inputs += hidden_fields({'branch': q['branch']})
                 folder_input = f'<input type="hidden" name="folder" value="{folder_id}">' if folder else ''
                 if sort in dict(columns):
                     def sort_value(case):
@@ -2241,7 +2644,7 @@ class Handler(BaseHTTPRequestHandler):
                         '<span class="sidebar-toggle-icon" aria-hidden="true"></span><span class="sidebar-toggle-label">收起侧栏</span></button></div>'
                         '<div id="sidebar-content" class="sidebar-content">')
                 if workspace_mode:
-                    folder_view = {key: q[key] for key in LEDGER_VIEW_FIELDS if key in q}
+                    folder_view = {**{key: q[key] for key in LEDGER_VIEW_FIELDS if key in q}, **custom_view}
                     if edit_mode:
                         folder_view['edit'] = '1'
                     body += folder_navigation(folders, folder_id, folder_view)
@@ -2257,8 +2660,13 @@ class Handler(BaseHTTPRequestHandler):
                 inventor_filter = (f'<details class="sidebar-filter-picker"><summary>发明人 · {inventor_summary}</summary>'
                                    +person_picker('inventor', '发明人', names, selected_inventors)+'</details>')
                 body += ('<label>专利类型'+type_filter+'</label>'+inventor_filter+progress_filter
-                         +department_filter+sidebar_extra_filters(q, date_years, assignee_names)
-                         +'<button>搜索 / 筛选</button></form></div></details>')
+                         +department_filter+sidebar_extra_filters(q, date_years, assignee_names))
+                for key, label in custom_columns.items():
+                    count = len(custom_view.get('filter_'+key, ()))
+                    status = f' · 已选 {count} 项' if count else ''
+                    body += (f'<details class="sidebar-filter-picker"><summary>{esc(label)}{status}</summary>'
+                             +custom_filter_picker(key, label, custom_choices[key], q)+'</details>')
+                body += '<button>搜索 / 筛选</button></form></div></details>'
                 if not workspace_mode:
                     body += ('<details class="sidebar-group sidebar-tools" data-sidebar-panel="tools"><summary>工具</summary><div class="sidebar-group-content">'
                              '<nav class="sidebar-menu" aria-label="工具"><a href="/deadlines">专利期限</a><a href="/export">导出全部案件 Excel</a>'
@@ -2271,12 +2679,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not workspace_mode:
                     body += ('<div class="sidebar-workspace"><nav class="sidebar-menu" aria-label="独立入口">'
                              '<a class="sidebar-master" href="/oa">OA 管理</a>'
-                             '<a class="sidebar-master" href="/workspace">工作空间</a></nav></div>')
+                             '<a class="sidebar-master" href="/workspace/folders">工作空间</a></nav></div>')
                 body += ('</div></aside><div class="ledger-sidebar-resizer" role="separator" tabindex="0" '
                          'aria-orientation="vertical" aria-label="调整侧栏宽度" aria-valuemin="220" aria-valuemax="520" '
                          'title="左右拖动调整侧栏宽度" hidden></div>'+SIDEBAR_STATE_SCRIPT+'<div class="ledger-results">')
-                filters = {key: q[key] for key in LEDGER_FILTER_FIELDS if key in q}
-                view = {key: q[key] for key in LEDGER_VIEW_FIELDS if key in q}
+                filters = {**{key: q[key] for key in LEDGER_FILTER_FIELDS if key in q}, **custom_view}
+                view = {**{key: q[key] for key in LEDGER_VIEW_FIELDS if key in q}, **custom_view}
                 toggle = ledger_url(view) if edit_mode else ledger_url(view, edit='1')
                 toggle_label = '退出编辑' if edit_mode else '开启编辑'
                 edit_button = f'<a class="button ledger-edit-toggle" href="{esc(toggle)}">{toggle_label}</a>'
@@ -2284,9 +2692,18 @@ class Handler(BaseHTTPRequestHandler):
                     edit_button = '<span class="muted">双击单元格编辑　</span>'+edit_button
                 header_query = {**view, 'edit': '1'} if edit_mode else view
                 filter_query = {key: value for key, value in header_query.items() if key != 'page'}
+                body += ledger_facets(db, filter_query, rows, custom_columns, custom_values)
+                if display=='reading':
+                    body += self.reading_view(db,rows[offset:offset+limit],header_query,folder_id,sort,direction,
+                                              page_number,pages,size,q.get('reading_edit')=='1',offset)
+                    self.send(self.render_page(title,body+'</div></div><script src="/ledger-columns.js" defer></script><script src="/reading.js" defer></script>',
+                                               ledger=True,active_nav='workspace' if workspace_mode else 'ledger',show_heading=False))
+                    return
                 settings_query = esc(urlencode({'view_'+key: value for key, value in header_query.items()}, doseq=True))
                 selectable = bool(rows) and not edit_row
                 heading = '空间内全部案件' if workspace_mode and not folder else '案件列表'
+                if q.get('branch'):
+                    heading = esc(folder['name'])
                 notice = {'saved': '栏目显示设置已保存', 'created': '新栏目已添加'}.get(q.get('column_notice'))
                 batch_count = q.get('batch_updated', '')
                 if re.fullmatch(r'[0-9]{1,9}', batch_count):
@@ -2294,29 +2711,37 @@ class Handler(BaseHTTPRequestHandler):
                     if workspace_mode and batch_count != '0':
                         notice += ' 已同步到案件总览。'
                 feedback = f'<p class="column-settings-notice" role="status">{notice}</p>' if notice else ''
-                body += ('<section>'+feedback+'<div class="ledger-heading"><h2>'+heading+' <span class="result-count">'+str(len(rows))+' 件</span></h2>'
-                         '<div class="ledger-heading-actions"><div class="column-tools" hidden>'
+                view_switch = workspace_view_switch('cases', folder_id) if workspace_mode else ''
+                body += ('<section>'+feedback+'<div class="ledger-heading"><div class="ledger-heading-main"><h2>'+heading+
+                         ' <span class="result-count">'+str(len(rows))+' 件</span></h2>'+view_switch+'</div>'
+                         '<details class="ledger-toolbar-popup ledger-settings-popup"><summary class="button button-secondary">栏目设置</summary>'
+                         '<div class="ledger-toolbar-menu">'
+                         f'<a href="/ledger/columns?{settings_query}">显示与新增栏目</a><div class="column-tools" hidden>'
                          '<button type="button" id="set-ledger-width" aria-haspopup="dialog" aria-controls="ledger-width-dialog">设置列宽</button>'
                          '<button type="button" id="reset-ledger-columns">恢复默认列顺序</button>'
                          '<button type="button" id="reset-ledger-widths" hidden>恢复默认列宽</button>'
-                         '<span class="column-announcement" role="status"></span></div>'
-                         f'<a class="button button-secondary" href="/ledger/columns?{settings_query}">栏目设置</a>')
+                         '<span class="column-announcement" role="status"></span></div></div></details></div>')
                 if selectable:
                     save_label = '整理到文件夹' if workspace_mode else '保存到工作空间'
-                    body += ('<span class="muted" id="selected-case-count" role="status" hidden>已选 0 件</span>'
+                    body += ('<div class="ledger-selection-toolbar" role="group" aria-label="所选案件操作">'
+                             '<span class="muted" id="selected-case-count" role="status" hidden>已选 0 件</span>'
                              f'<button class="workspace-save" form="case-selection" id="copy-selected-cases">{save_label}</button>'
+                             '<details class="ledger-toolbar-popup ledger-export-popup"><summary class="button button-secondary">导出</summary>'
+                             '<div class="ledger-toolbar-menu">'
                              '<button class="button-secondary workspace-save" form="case-selection" '
                              'formaction="/export/selected">导出所选 Excel</button>'
                              '<button class="button-secondary workspace-save" form="case-selection" '
-                             'formaction="/export/selected-with-files">导出 Excel 和申请文件</button>'
+                             'formaction="/export/selected-with-files">导出 Excel 和申请文件</button></div></details>'
                              '<button class="button-secondary workspace-save" form="case-selection" '
                              'formaction="/cases/batch-edit">批量修改</button>')
                     if workspace_mode:
                         remove_label = '移出所选' if folder else '移出工作空间'
                         body += (f'<button class="button-secondary workspace-save" form="case-selection" '
                                  f'formaction="/folders/remove/confirm">{remove_label}</button>')
-                body += '</div></div><div class="ledger-controls">'
-                body += filter_conditions(filter_query)
+                    body += '</div>'
+                body += '<div class="ledger-controls">'
+                body += (f'<a class="button button-secondary reading-switch" data-reading-mode="reading" href="{esc(ledger_url(view,display="reading"))}">图文阅览</a>')
+                body += filter_conditions(filter_query, custom_columns)
                 if not edit_row:
                     group_rows = ledger_cases(db, {**q, 'group_value': ''}) if q.get('group_value') else rows
                     group = groups.get(q.get('group'))
@@ -2333,14 +2758,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     empty_message = ''
                 final_files = final_application_files(db, folder_id) if rows and not edit_mode else {}
-                status_categories = ('交底书', '申请文件')
-                visible_attachments = set()
-                if rows and not edit_mode:
-                    visible_attachments = {tuple(row) for row in db.execute('''
-                        SELECT DISTINCT a.case_id, a.category FROM attachments a
-                        LEFT JOIN folder_hidden_attachments h ON h.folder_id=? AND h.attachment_id=a.id
-                        WHERE a.category IN (?, ?) AND h.attachment_id IS NULL
-                    ''', (folder_id, *status_categories))}
+                visible_attachments = visible_case_attachments(db, folder_id) if rows and not edit_mode else set()
                 for index, case in enumerate(rows[offset:offset + limit], offset + 1):
                     cid = case['id']
                     if edit_row == str(cid):
@@ -2374,7 +2792,7 @@ class Handler(BaseHTTPRequestHandler):
                             link_title = '下载最终申请文件' if final_id else '查看附件与版本'
                             target = '' if final_id else ' target="_blank" rel="noopener"'
                             content = f'<a href="{esc(name_url)}" title="{link_title}"{target}>{content}</a>'
-                            attachment_statuses = [(label, (cid, label) in visible_attachments) for label in status_categories]
+                            attachment_statuses = [(label, (cid, label) in visible_attachments) for label in ATTACHMENT_FILTER_LABELS]
                             if not all(uploaded for _, uploaded in attachment_statuses):
                                 statuses = []
                                 for label, uploaded in attachment_statuses:
@@ -2399,7 +2817,8 @@ class Handler(BaseHTTPRequestHandler):
                 body += '<form id="ledger-sort-form" action="/ledger/sort" method="post" hidden>'+ledger_context(sort_context)+'</form>'
                 body += header_filter_dialogs(filter_query, {'department': departments, 'inventor': names,
                                                              'type': TYPES, 'status': PROGRESS_OPTIONS,
-                                                             'rating': RATINGS, 'assignees': assignee_names}, date_years)
+                                                             'rating': RATINGS, 'assignees': assignee_names}, date_years,
+                                              columns, custom_choices)
                 if selectable:
                     hidden = ' hidden' if workspace_mode else ''
                     selection_form = f'<form id="case-selection" action="/folders/choose" method="post"{hidden}>'+ledger_context(header_query)
@@ -2415,7 +2834,7 @@ class Handler(BaseHTTPRequestHandler):
                                 f'<button>保存本行</button><a href="{esc(ledger_url(view, edit="1"))}">取消</a></form>')
                 body += '<div class="ledger-footer">'+selection_form+row_form+edit_button+'</div>'
                 body += '</section>'
-                self.send(self.render_page(title, body+'</div></div><script src="/ledger-columns.js" defer></script>',
+                self.send(self.render_page(title, body+'</div></div><script src="/ledger-columns.js" defer></script><script src="/reading.js" defer></script>',
                                            ledger=True, active_nav='workspace' if workspace_mode else 'ledger',
                                            show_heading=False))
             elif u.path == '/ledger/columns':
@@ -2471,7 +2890,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not draft:
                     body += f'<a href="/literature?case_id={cid}">关联文献</a><a href="#case-memo">备忘录</a><a href="/oa?case={cid}">OA 管理</a>'
                 if is_workspace(scope):
-                    back = esc(ledger_url({'management': '1'}, folder=scope.get('folder')))
+                    back = esc(ledger_url(scope, management='1'))
                     label = '返回文件夹：'+folder['name'] if folder else '返回工作空间'
                     body += f'<a href="{back}">{esc(label)}</a><a href="/case?id={cid}">在案件总览打开</a>'
                 body += '</nav>'
@@ -2626,9 +3045,76 @@ class Handler(BaseHTTPRequestHandler):
                 self.send('公开号,专利名称,链接,标签\r\n'.encode('utf-8-sig'), 'text/csv; charset=utf-8', filename='专利文献导入模板.csv')
             elif u.path == '/literature':
                 self.send(self.render_page('专利文献库', literature.page(db, q, literature.user_key(self)), active_nav='literature'))
+            elif u.path == '/patent-research':
+                record = patent_research.find_record(db, q['edit']) if q.get('edit') else None
+                if record or q.get('new') == '1':
+                    title = '编辑调研记录' if record else '添加调研专利'
+                    body = patent_research.record_editor(db, record)
+                else:
+                    title, body = '原调研记录', patent_research.research_page(db, q)
+                new_note = '<div class="project-control-row"><a class="button" href="/patent-notes/?quick=1">＋ 新建留痕</a></div>'
+                self.send(self.render_page(title, new_note+body, active_nav='patent-research', show_heading=False))
+            elif u.path == '/patent-research/file':
+                attachment = patent_research.find_file(db, q.get('id'))
+                self.send(attachment['content'], 'application/octet-stream', filename=attachment['name'])
+            elif u.path == '/patent-research/text':
+                self.send(self.render_page('调研资料正文', patent_research.text_page(db, q.get('id')), active_nav='patent-research'))
+            elif u.path == '/patent-research/delete':
+                record = patent_research.find_record(db, q.get('id'))
+                self.send(self.render_page('删除调研记录', patent_research.delete_page(record), active_nav='patent-research'))
+            elif u.path == '/project-ui.js':
+                self.send((ROOT/'project-ui.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif u.path == '/reading.js':
+                self.send((ROOT/'reading.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif u.path == '/reading/figure':
+                row = db.execute("""SELECT r.figure,r.image_type FROM case_reading r JOIN cases c ON c.id=r.case_id
+                                   WHERE c.id=? AND c.deleted_at=''""",(q.get('id'),)).fetchone()
+                if not row or row['figure'] is None:
+                    raise LookupError('没有摘要附图')
+                self.send(row['figure'],row['image_type'])
+            elif u.path == '/reading/full':
+                attachment = db.execute("""SELECT a.* FROM attachments a JOIN cases c ON c.id=a.case_id
+                    WHERE a.id=? AND a.category='申请文件' AND c.deleted_at=''""",(q.get('id'),)).fetchone()
+                if not attachment:
+                    raise LookupError('没有申请文件')
+                source = self.data_dir/'uploads'/attachment['stored']
+                if not source.is_file():
+                    raise LookupError('申请文件不存在')
+                content = source.read_bytes()
+                if content.startswith(b'%PDF-'):
+                    self.send(content,'application/pdf')
+                else:
+                    self.send(content,'application/octet-stream',filename=attachment['name'])
             elif u.path == '/personal-projects':
-                self.send(self.render_page('个人项目', personal_projects.projects_page(db, q.get('edit'), q.get('new') == '1', q.get('files')),
+                self.send(self.render_page('项目管理', personal_projects.projects_page(db, q.get('edit'), q.get('new') == '1', q.get('files'), q),
                                            active_nav='personal-projects'))
+            elif u.path in ('/personal-projects/timeline','/personal-projects/reports','/personal-projects/settings'):
+                route = u.path.rsplit('/',1)[1]
+                title = {'timeline':'全局工作时间轴','reports':'工作汇报中心','settings':'项目设置'}[route]
+                body = project_features.settings_page(db) if route=='settings' else project_features.reports_page(db,q,route=='reports')
+                self.send(self.render_page(title,body,active_nav='personal-projects'))
+            elif u.path == '/personal-projects/reports/export':
+                report = db.execute('SELECT * FROM project_report_versions WHERE id=?',(q.get('id'),)).fetchone()
+                if not report:
+                    raise LookupError('汇报不存在')
+                text = report['title']+'\n\n'+report['body']
+                if q.get('format')=='print':
+                    self.send('<!doctype html><meta charset="utf-8"><title>'+esc(report['title'])+'</title><article><pre style="white-space:pre-wrap;font:16px system-ui">'+esc(text)+'</pre></article>')
+                elif q.get('format') in ('txt','md'):
+                    self.send(text,'text/plain; charset=utf-8',filename='工作汇报.'+q['format'])
+                elif q.get('format')=='docx':
+                    self.send(project_features.report_word(report['title'],report['body']),
+                              'application/vnd.openxmlformats-officedocument.wordprocessingml.document',filename='工作汇报.docx')
+                elif q.get('format')=='xlsx':
+                    self.send(project_features.report_excel(report),XLSX_MIME,filename='工作汇报.xlsx')
+                else:
+                    raise ValueError('无效的导出格式')
+            elif u.path == '/personal-projects/entry-file':
+                file = db.execute("""SELECT f.name,f.content FROM project_entry_files f JOIN project_entries e ON f.entry_id=e.id
+                     JOIN personal_projects p ON p.id=e.project_id WHERE f.id=? AND e.deleted='' AND p.deleted=''""",(q.get('id'),)).fetchone()
+                if not file:
+                    raise LookupError('附件不存在')
+                self.send(file['content'],'application/octet-stream',filename=file['name'])
             elif u.path == '/personal-projects/file':
                 attachment = personal_projects.find_attachment(db, q.get('id'))
                 self.send(attachment['content'], 'application/octet-stream', filename=attachment['name'])
@@ -2675,6 +3161,9 @@ class Handler(BaseHTTPRequestHandler):
                     <input type="hidden" name="id" value="{r['case_id']}">
                     <input type="hidden" name="file" value="{esc(r['stored'])}">
                     <a href="/case?id={r['case_id']}#attachments">取消</a><button>确认删除</button></form></section>'''))
+            elif u.path == '/personal-work/history':
+                body = personal_work.history_page(db, q.get('year', ''), q.get('q', ''))
+                self.send(self.render_page('个人工作历史', body, active_nav='personal-work'))
             elif u.path in ('/personal-work', '/personal-work/report', '/personal-work/delete'):
                 date = personal_work.work_date(q['week']) if q.get('week') else dt.date.today()
                 start, end = personal_work.work_week(date)
@@ -2724,7 +3213,14 @@ class Handler(BaseHTTPRequestHandler):
                                     z.write(p,'uploads/'+p.name)
                             relative = self.data_dir.relative_to(self.server.data_root).as_posix()
                             target = 'data' if relative == '.' else 'data/' + relative
-                            z.writestr('恢复说明.txt', f'本备份只包含当前账户的业务数据。停止程序并保留现有 data 文件夹副本后，将本备份中的 patents.sqlite3 和 uploads 一起恢复至 {target}。备份没有附件时请使用空的 uploads 文件夹。若使用自定义数据目录，以该目录替代 data。账户注册表位于 data/.accounts，请保留原文件。')
+                            notes = self.data_dir/'patent-notes'/'notes.sqlite3'
+                            if notes.is_file():
+                                with tempfile.TemporaryFile() as notes_archive:
+                                    self.server.notes_runtime(self.data_dir).store.backup(notes_archive)
+                                    notes_archive.seek(0)
+                                    with z.open('patent-notes.zip','w') as packed:
+                                        shutil.copyfileobj(notes_archive,packed)
+                            z.writestr('恢复说明.txt', f'本备份只包含当前账户的业务数据。停止程序并保留现有 data 文件夹副本后，将本备份中的 patents.sqlite3 和 uploads 一起恢复至 {target}。备份没有附件时请使用空的 uploads 文件夹。若使用自定义数据目录，以该目录替代 data。账户注册表位于 data/.accounts，请保留原文件。若有 patent-notes.zip，请按 README 的专利留痕说明独立校验与恢复。')
                     finally:
                         snapshot.unlink(missing_ok=True)
                 self.send(out.getvalue(),'application/zip',filename='专利完整备份-'+dt.date.today().isoformat()+'.zip')
@@ -2734,6 +3230,185 @@ class Handler(BaseHTTPRequestHandler):
     def comparison_select(self, comparisons):
         options = ''.join(f'<option value="{r["id"]}">#{r["id"]} {esc(r["publication"])} {esc(r["title"])}</option>' for r in comparisons)
         return '<select name="comparison_id"><option value="">无</option>'+options+'</select>'
+
+    def reading_view(self,db,cases,view,folder_id,sort,direction,page_number,pages,size,editing,offset):
+        final = final_application_files(db,folder_id)
+        data = case_reading.read_rows(db,[c['id'] for c in cases])
+        display_url = ledger_url(view,display='reading')
+        list_url = ledger_url(view,display='list',reading_starred=None)
+        switches = (f'<a class="button button-secondary" href="{esc(list_url)}" data-reading-mode="list">列表模式</a> '
+                    '<strong>图文阅览</strong>')
+        search = filter_conditions(view,{})
+        sort_fields = {**{key:label for key,label in LEDGER_COLUMNS},'':'默认顺序'}
+        sorting = ''.join(f'<a class="chip" href="{esc(ledger_url(view,sort=key,order="asc" if sort!=key or direction=="desc" else "desc",page=None))}">'
+                          f'{esc(label)}{(" ↑" if direction=="asc" else " ↓") if sort==key and key else ""}</a>' for key,label in sort_fields.items())
+        if editing:
+            controls = f'<button form="reading-edit">保存修改</button> <a class="button button-secondary" href="{esc(display_url)}">取消修改</a>'
+        else:
+            starred_only = view.get('reading_starred')=='1'
+            star_url = esc(ledger_url(view,reading_starred=None if starred_only else '1',page=None))
+            controls = f'<a class="button button-secondary" href="{star_url}">{"显示全部结果" if starred_only else "只看收藏"}</a>'
+        body = f'<section class="ledger reading-panel"><div class="reading-toolbar">{switches}{controls}</div>{search}'
+        body += '<div class="reading-toolbar" aria-label="排序方式">'+sorting+'</div>'
+        if not editing:
+            body += ('<div class="reading-toolbar"><label>阅览密度<select id="reading-density"><option value="standard">标准</option>'
+                     '<option value="compact">紧凑</option><option value="full">完整</option></select></label>'
+                     '<label>标准模式行数<input type="number" id="reading-lines" min="2" max="20" value="5"></label>'
+                     '<label>附图比例<input type="range" id="reading-width" min="15" max="45" value="27"></label>'
+                     '<label><input type="checkbox" id="reading-images" checked>显示摘要附图</label>'
+                     '<button type="button" class="button-secondary" data-reading-all="open">展开全部</button>'
+                     '<button type="button" class="button-secondary" data-reading-all="close">收起全部</button>'
+                     '<form method="post" action="/reading/initialize">'+ledger_context(view)
+                     +'<button>初始化历史案件（每批 20 件）</button></form>'
+                     '<details><summary>显示字段</summary><div class="reading-toolbar">'
+                     +''.join(f'<label><input type="checkbox" data-reading-field-toggle="{key}" checked>{label}</label>'
+                              for key,label in (('number','案号'),('name','案件名称'),('application_date','申请日'),
+                                                ('department','部门'),('inventors','发明人'),('claim','第一权利要求'),('file','全文链接')))
+                     +'</div></details></div>')
+            if cases:
+                body += ('<form id="reading-selection" class="reading-toolbar reading-bulk" method="post" action="/folders/choose">'
+                         +ledger_context(view)
+                         +'<label><input type="checkbox" id="reading-select-all">本页全选</label>'
+                         '<span id="reading-selected-count" aria-live="polite">已选 0 件</span>'
+                         '<button class="button-secondary" data-reading-selected disabled>保存到工作空间</button>'
+                         '<button class="button-secondary" formaction="/export/selected" data-reading-selected disabled>导出所选 Excel</button>'
+                         '</form>')
+        if editing:
+            body += '<form id="reading-edit" action="/reading/save" method="post" enctype="multipart/form-data">'+ledger_context(view)
+        body += '<div id="reading-cards" class="scroll ledger-table-scroll reading-scroll" tabindex="0" role="region" aria-label="图文案件列表">'
+        for index,case in enumerate(cases,offset+1):
+            cid = case['id']
+            files = db.execute("""SELECT a.id,a.name FROM attachments a LEFT JOIN folder_hidden_attachments h
+                 ON h.attachment_id=a.id AND h.folder_id=? WHERE a.case_id=? AND a.category='申请文件'
+                 AND h.attachment_id IS NULL ORDER BY a.id DESC""",(folder_id,cid)).fetchall()
+            item = dict(data.get(cid,{}))
+            preferred = item.get('source_id') if item else final.get(cid)
+            available = {f['id'] for f in files}
+            if preferred not in available:
+                if preferred and item:
+                    item.update(first_claim='',has_figure=0)
+                preferred = None
+            item['display_source'] = preferred
+            comment = ''
+            if not editing:
+                saved_comment = db.execute('SELECT body FROM case_reading_comments WHERE case_id=?',(cid,)).fetchone()
+                is_starred = db.execute('SELECT 1 FROM case_reading_stars WHERE case_id=?',(cid,)).fetchone() is not None
+                star_label = '取消收藏' if is_starred else '收藏案件'
+                star = (f'<form class="reading-star" method="post" action="/reading/star">{ledger_context(view)}'
+                        f'<input type="hidden" name="case_id" value="{cid}">'
+                        f'<input type="hidden" name="starred" value="{0 if is_starred else 1}">'
+                        f'<button type="submit" aria-label="{star_label}" title="{star_label}" aria-pressed="{str(is_starred).lower()}">'
+                        f'{"★" if is_starred else "☆"}</button></form>')
+                comment = (f'<form class="reading-comment" method="post" action="/reading/comment">{ledger_context(view)}'
+                           f'<input type="hidden" name="case_id" value="{cid}"><label>批注'
+                           f'<textarea name="body" rows="2" maxlength="10000" placeholder="写下对这件专利的批注">{esc(saved_comment["body"] if saved_comment else "")}</textarea>'
+                           '</label><button class="button-secondary">保存批注</button></form>')
+            body += case_reading.card(index,case,item,case_url(cid,view),
+                       '/reading/full?'+urlencode({'id':preferred}) if preferred else '',view.get('q',''),editing,files,comment,star if not editing else '')
+        body += '</div>' if cases else '<p class="muted">暂无符合条件的案件。</p></div>'
+        if editing:
+            body += '</form>'
+        else:
+            body += ledger_pager(view,size,page_number,pages)
+            edit_url = esc(display_url + ('&' if '?' in display_url else '?') + 'reading_edit=1')
+            body += f'<div class="ledger-footer"><a class="button ledger-edit-toggle" href="{edit_url}">开启编辑</a></div>'
+        return body+'</section>'
+
+    def prepare_reading_upload(self, db, cid, aid, choose_primary):
+        current = db.execute("""SELECT 1 FROM attachments WHERE case_id=? AND category='申请文件' AND id<>? LIMIT 1""",
+                             (cid,aid)).fetchone()
+        if current and not choose_primary:
+            return
+        db.execute("""INSERT INTO case_reading(case_id,source_id,status) VALUES(?,?,'等待提取')
+            ON CONFLICT(case_id) DO UPDATE SET source_id=excluded.source_id, first_claim='',figure=NULL,image_type='',
+                  extracted_at='',status='等待提取',manual_claim=0,manual_figure=0""",(cid,aid))
+        if not hasattr(self,'reading_jobs'):
+            self.reading_jobs = {}
+        self.reading_jobs[cid] = aid
+        if choose_primary:
+            db.execute("""INSERT INTO final_application_files(case_id,attachment_id) VALUES(?,?)
+                ON CONFLICT(case_id) DO UPDATE SET attachment_id=excluded.attachment_id""",(cid,aid))
+
+    def start_reading_jobs(self):
+        jobs = getattr(self,'reading_jobs',{})
+        if not jobs:
+            return
+        directory = self.data_dir
+        def process():
+            for cid, aid in jobs.items():
+                try:
+                    with connect(directory) as db:
+                        row = db.execute('SELECT * FROM attachments WHERE id=? AND case_id=?',(aid,cid)).fetchone()
+                    if not row:
+                        continue
+                    extracted = case_reading.extract(directory/'uploads'/row['stored'],row['name'])
+                    with MUTATION_LOCK, connect(directory) as db:
+                        current = db.execute('SELECT source_id,status FROM case_reading WHERE case_id=?',(cid,)).fetchone()
+                        if current and current['source_id']==aid and current['status']=='等待提取':
+                            case_reading.refresh(db,directory,row,True,extracted)
+                except (OSError,sqlite3.Error):
+                    continue
+        threading.Thread(target=process,daemon=True).start()
+
+    def save_reading(self, db, fields, files, view):
+        case_ids = [int(key[5:]) for key in fields if re.fullmatch(r'case_\d+', key)]
+        if not case_ids:
+            return
+        allowed = {row['id'] for row in ledger_cases(db,view)}
+        final = final_application_files(db, int(view.get('folder') or 0))
+        for cid in case_ids:
+            if cid not in allowed:
+                raise ValueError('案件不在当前视图中，请重新打开图文阅览')
+            existing = db.execute('SELECT * FROM cases WHERE id=?',(cid,)).fetchone()
+            old = db.execute('SELECT * FROM case_reading WHERE case_id=?',(cid,)).fetchone()
+            field_names = ('number','name','application_date','department','inventors')
+            changed = {}
+            for key in field_names:
+                value = fields.get(f'{key}_{cid}','').strip()
+                if key=='application_date' and value:
+                    value = dt.date.fromisoformat(value).isoformat()
+                if key=='department':
+                    value = canonical_department(value)
+                if value != (existing[key] or ''):
+                    changed[key] = value or None if key=='number' else value
+            if changed:
+                if changed.get('number') and db.execute('SELECT 1 FROM cases WHERE id<>? AND number=?',(cid,changed['number'])).fetchone():
+                    raise ValueError('案号已存在：'+changed['number'])
+                db.execute('UPDATE cases SET '+','.join(key+'=?' for key in changed)+' WHERE id=?',(*changed.values(),cid))
+            source = int(fields.get(f'source_{cid}') or 0) or None
+            previous = old['source_id'] if old else final.get(cid)
+            if source and not db.execute("""SELECT 1 FROM attachments a LEFT JOIN folder_hidden_attachments h
+                    ON h.attachment_id=a.id AND h.folder_id=? WHERE a.id=? AND a.case_id=? AND a.category='申请文件'
+                    AND h.attachment_id IS NULL""",(view.get('folder') or 0,source,cid)).fetchone():
+                raise ValueError('主申请文件不属于当前案件')
+            old_claim = old['first_claim'] if old else ''
+            claim = fields.get(f'claim_{cid}','').replace('\r\n','\n')
+            figure_upload = files.get(f'figure_{cid}',[])
+            clear = fields.get(f'clear_{cid}')=='1'
+            if clear and figure_upload and figure_upload[0][0]:
+                raise ValueError('请在上传新图和清空图片之间选择一项')
+            figure_change = bool(clear or (figure_upload and figure_upload[0][0]))
+            if len(claim)>100000:
+                raise ValueError('第一权利要求最多十万字符')
+            if source!=previous and claim==old_claim and old and not old['manual_claim']:
+                claim=''
+            if claim!=old_claim or source!=previous or figure_change:
+                db.execute('INSERT OR IGNORE INTO case_reading(case_id,source_id) VALUES(?,?)',(cid,source))
+                if old and source!=previous:
+                    db.execute("""UPDATE case_reading SET source_id=?,status='主申请文件已调整',
+                        figure=CASE WHEN manual_figure THEN figure ELSE NULL END,
+                        image_type=CASE WHEN manual_figure THEN image_type ELSE '' END WHERE case_id=?""",(source,cid))
+                if claim!=old_claim:
+                    db.execute('UPDATE case_reading SET first_claim=?,manual_claim=1 WHERE case_id=?',(claim,cid))
+                if figure_change:
+                    figure = None if clear else figure_upload[0][1]
+                    mime = case_reading.image_type(figure) if figure else ''
+                    if not clear and (not mime or len(figure)>12*1024*1024):
+                        raise ValueError('摘要附图请选择 12 MB 内的 PNG、JPEG、GIF 或 WebP 文件')
+                    db.execute('UPDATE case_reading SET figure=?,image_type=?,manual_figure=1 WHERE case_id=?',(figure,mime,cid))
+                changed['阅读内容'] = True
+            if changed:
+                record(db,cid,'保存图文阅览：'+'、'.join(changed))
 
     def case_records(self, db, cid):
         records = db.execute('SELECT * FROM records WHERE case_id=? ORDER BY id DESC', (cid,))
@@ -2759,7 +3434,9 @@ class Handler(BaseHTTPRequestHandler):
                  '<form action="/upload" method="post" enctype="multipart/form-data">'+context+
                  '<fieldset class="attachment-category-picker"><legend>分类</legend>'
                  f'<div>{category_choices}</div></fieldset><label>关联对比文件（仅对比文件分类）'+comparison_select+
-                 '</label><label>选择文件（可多选）<input type="file" name="file" multiple required></label><button>上传文件</button></form>')
+                 '</label><label>选择文件（可多选）<input type="file" name="file" multiple required></label>'
+                 '<label><input type="checkbox" name="reading_primary" value="1">将最后选中的申请文件设为主文件并刷新图文内容</label>'
+                 '<button>上传文件</button></form>')
         preferred = db.execute('SELECT attachment_id FROM final_application_files WHERE case_id=?', (cid,)).fetchone()
         final_id = preferred['attachment_id'] if preferred else next(
             (row['id'] for row in rows if row['category'] == '申请文件'), None)
@@ -2835,6 +3512,9 @@ class Handler(BaseHTTPRequestHandler):
         public = path in AUTH_TITLES
         if not public and not self.authorize():
             return
+        if path.startswith('/patent-notes/'):
+            self.serve_notes()
+            return
         try:
             # Block cross-origin browser form submissions to the local service.
             origin = self.headers.get('Origin')
@@ -2858,23 +3538,33 @@ class Handler(BaseHTTPRequestHandler):
                         f[key] = part.get_payload(decode=True).decode('utf-8')
             else:
                 params = parse_qs(raw.decode(), keep_blank_values=True)
-                untrimmed = {'/disclosure/save': 'disclosure_text', '/memo/save': 'memo_text'}.get(path)
-                f = {k:(v[0] if public or k == untrimmed else v[0].strip())
+                untrimmed = {'/disclosure/save': 'disclosure_text', '/memo/save': 'memo_text',
+                             '/patent-research/save': 'notes'}.get(path)
+                f = {k:(v[0] if public or k == untrimmed or (path == '/patent-research/save' and k == 'comment') else v[0].strip())
                      for k,v in params.items()}
                 if not public and 'view_department' in params:
                     f['view_department'] = department_filters(params['view_department'])
                 if not public and 'view_rating' in params:
                     f['view_rating'] = rating_filters(params['view_rating'])
                 if not public:
-                    for key in ('view_assignees', 'view_status', 'view_inventor', 'view_year'):
+                    for key in ('view_assignees', 'view_status', 'view_inventor', 'view_year', 'view_missing_attachment'):
                         if key in params:
                             f[key] = tuple(dict.fromkeys(value for value in params[key] if value))
+                    for key, values in params.items():
+                        if key.startswith('view_') and CUSTOM_FILTER_FIELD.fullmatch(key[5:]):
+                            f[key] = tuple(dict.fromkeys(value for value in values if value))
                 if path in ('/cases/delete/confirm', '/cases/delete', '/folders/remove/confirm', '/folders/remove',
                             '/folders/choose', '/folders/transfer', '/export/selected', '/export/selected-with-files',
                             '/cases/batch-edit', '/cases/batch-edit/apply'):
                     f['case_ids'] = params.get('case_ids', [])
                 if path == '/literature/batch':
                     f['document_ids'] = params.get('document_ids', [])
+                if path in ('/patent-research/export', '/patent-research/move'):
+                    f['research_ids'] = params.get('research_ids', [])
+                if path == '/personal-projects/action':
+                    f['project_ids'] = params.get('project_ids', [])
+                if path == '/personal-projects/reports/generate':
+                    f['entry_ids'] = params.get('entry_ids', [])
             submitted = f.get('_session', '')
             if not public and (not submitted.isascii() or not hmac.compare_digest(submitted, form_token(self.session_token()))):
                 raise ValueError('登录状态已变化，请刷新页面后重试。')
@@ -2900,9 +3590,99 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('此操作请在案件总览办理')
         if is_workspace(scope) and path in SHARED_CASE_ACTIONS and path != '/toggle' and not cid:
             raise ValueError('请从工作空间选择已有案件')
+        if path in ('/patent-research/export', '/patent-research/move'):
+            with connect(self.data_dir) as db:
+                records = patent_research.selected_records(db, f.get('research_ids', ()))
+                if path == '/patent-research/export':
+                    with tempfile.TemporaryFile() as bundle:
+                        patent_research.archive_records(db, records, bundle)
+                        size = bundle.tell()
+                        bundle.seek(0)
+                        self.send(bundle, 'application/zip', filename='所选专利调研资料.zip', length=size)
+                    return
+                folder = patent_research.move_records(db, records, f.get('destination', ''))
+            self.redirect('/patent-research?'+urlencode({'folder': folder}))
+            return
+        if path == '/patent-research/import':
+            with connect(self.data_dir) as db:
+                results = patent_research.import_pdfs(db, files.get('file', ()))
+            self.send(self.render_page('PDF 导入结果', patent_research.import_results(results), active_nav='patent-research'))
+            return
+        if path in ('/patent-research/save', '/patent-research/delete'):
+            destination = '/patent-research'
+            with connect(self.data_dir) as db:
+                if path == '/patent-research/save':
+                    record_id = patent_research.save_record(db, f, files.get('file', ()))
+                    destination += f'?edit={record_id}'
+                else:
+                    patent_research.delete_record(db, f.get('research_id'))
+            self.redirect(destination)
+            return
+        if path in ('/personal-projects/action','/personal-projects/entry','/personal-projects/reports/generate','/personal-projects/reports/save'):
+            route = path.rsplit('/',1)[1]
+            with MUTATION_LOCK, connect(self.data_dir) as db:
+                if route=='generate':
+                    body = project_features.generate_report(db,f)
+                elif route=='save':
+                    snapshot = project_features.save_report(db,f)
+                elif route=='entry':
+                    pid = project_features.entry_action(db,f,files.get('file',()))
+                else:
+                    pid = project_features.action(db,f)
+            if route=='generate':
+                self.send(self.render_page('工作汇报',body,active_nav='personal-projects'))
+            elif route=='save':
+                self.redirect(f'/personal-projects/reports?snapshot={snapshot}&saved=1')
+            elif route=='entry':
+                self.redirect(f'/personal-projects?detail={pid}&saved=1#project-{pid}')
+            else:
+                destination = '/personal-projects'
+                if f.get('operation')=='settings':
+                    destination += '/settings'
+                elif f.get('operation')=='restore':
+                    destination += '?view=trash'
+                self.redirect(destination)
+            return
+        if path in ('/reading/preference','/reading/initialize','/reading/save','/reading/comment','/reading/star'):
+            view = submitted_view(f)
+            with MUTATION_LOCK, connect(self.data_dir) as db:
+                if path=='/reading/preference':
+                    if f.get('display') not in ('reading','list'):
+                        raise ValueError('无效的阅览模式')
+                    db.execute("""INSERT INTO ledger_preferences(name,value) VALUES('display',?)
+                        ON CONFLICT(name) DO UPDATE SET value=excluded.value""",(f['display'],))
+                elif path=='/reading/initialize':
+                    count = case_reading.initialize(db,self.data_dir,20)
+                elif path in ('/reading/comment','/reading/star'):
+                    cid = int(f.get('case_id') or 0)
+                    if not any(c['id']==cid for c in ledger_cases(db,view)):
+                        raise ValueError('案件不在当前视图中')
+                    if path=='/reading/star':
+                        if f.get('starred')=='1':
+                            db.execute('INSERT OR IGNORE INTO case_reading_stars(case_id) VALUES(?)',(cid,))
+                        else:
+                            db.execute('DELETE FROM case_reading_stars WHERE case_id=?',(cid,))
+                    else:
+                        body = f.get('body','')
+                        if len(body)>10000:
+                            raise ValueError('批注最多可保存 10000 字符')
+                        db.execute("""INSERT INTO case_reading_comments(case_id,body) VALUES(?,?)
+                            ON CONFLICT(case_id) DO UPDATE SET body=excluded.body""",(cid,body))
+                else:
+                    self.save_reading(db,f,files,view)
+            if path=='/reading/preference':
+                self.send('{"ok":true}','application/json')
+            elif path=='/reading/initialize':
+                self.send(self.render_page('图文阅览初始化',f'<section><p>本次已处理 {count} 件历史案件。</p>'
+                    f'<a href="{esc(ledger_url(view,display="reading"))}">返回图文阅览</a></section>'))
+            elif path in ('/reading/comment','/reading/star'):
+                self.redirect(ledger_url(view,display='reading',saved='1')+f'#reading-case-{cid}')
+            else:
+                self.redirect(ledger_url(view,display='reading',saved='1'))
+            return
         if path in ('/personal-projects/save', '/personal-projects/delete', '/personal-projects/upload'):
             destination = '/personal-projects'
-            with connect(self.data_dir) as db:
+            with MUTATION_LOCK, connect(self.data_dir) as db:
                 if path == '/personal-projects/save':
                     personal_projects.save_project(db, f)
                 elif path == '/personal-projects/upload':
@@ -3243,7 +4023,18 @@ class Handler(BaseHTTPRequestHandler):
                     destination_id = create_folder(db, name, parent_id)
                 if action == 'move':
                     db.executemany(FOLDER_SUBTREE + '''
-                        DELETE FROM folder_cases WHERE folder_id IN (SELECT id FROM subtree) AND case_id=? AND folder_id<>?''',
+                        , source_parents(id) AS (
+                            SELECT parent_id FROM folders WHERE id=?1
+                            UNION ALL SELECT f.parent_id FROM folders f JOIN source_parents p ON f.id=p.id
+                        ), target_path(id) AS (
+                            SELECT id FROM folders WHERE id=?3
+                            UNION ALL SELECT f.parent_id FROM folders f JOIN target_path p ON f.id=p.id
+                        )
+                        DELETE FROM folder_cases WHERE case_id=?2 AND folder_id<>?3 AND (
+                            folder_id IN (SELECT id FROM subtree)
+                            OR folder_id IN (SELECT id FROM source_parents WHERE id IS NOT NULL
+                                             EXCEPT SELECT id FROM target_path)
+                        )''',
                         ((source, case['id'], destination_id) for case in rows))
                 db.executemany('INSERT INTO folder_cases(folder_id, case_id) VALUES(?, ?) ON CONFLICT DO NOTHING',
                                [(destination_id, case['id']) for case in rows])
@@ -3329,12 +4120,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('请选择要上传的文件')
                 created_files = []
                 try:
-                    for name, content in uploads:
+                    for index, (name, content) in enumerate(uploads):
                         stored = uuid.uuid4().hex
                         destination = self.data_dir / 'uploads' / stored
                         created_files.append(destination)
                         destination.write_bytes(content)
-                        record_case_attachment(db, cid, comp, cat, name, stored)
+                        aid = record_case_attachment(db, cid, comp, cat, name, stored)
+                        if cat=='申请文件':
+                            self.prepare_reading_upload(db,cid,aid,f.get('reading_primary')=='1' and index==len(uploads)-1)
                     db.commit()
                 except Exception as error:
                     for destination in created_files:
@@ -3345,6 +4138,7 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(error, OSError):
                         raise ValueError('写入附件失败，请检查数据目录是否可写及磁盘空间是否充足') from error
                     raise
+                self.start_reading_jobs()
             elif path in ('/folders/attachment/remove', '/folders/attachment/restore'):
                 folder = workspace_membership(db, cid, scope)
                 if not folder or not folder['direct_member']:
@@ -3404,7 +4198,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise ValueError('未知操作')
         if path in ('/folders/transfer', '/folders/create', '/folders/rename', '/folders/organize'):
-            self.redirect(ledger_url({'management':'1'}, folder=destination_id))
+            branch = f.get('view_branch', '')
+            if path == '/folders/transfer' and branch:
+                branch = destination_id
+            self.redirect(ledger_url({'management':'1'}, folder=destination_id, branch=branch))
             return
         if path == '/folders/delete':
             self.redirect('/workspace')

@@ -123,6 +123,12 @@ class TeamService:
                 db.execute('''CREATE TABLE IF NOT EXISTS team_audit(
                     id INTEGER PRIMARY KEY, created TEXT NOT NULL, actor_key TEXT NOT NULL,
                     actor_name TEXT NOT NULL, action TEXT NOT NULL, targets TEXT NOT NULL)''')
+                db.execute('''CREATE TABLE IF NOT EXISTS team_reading_comments(
+                    user_key TEXT NOT NULL, case_id INTEGER NOT NULL REFERENCES cases(id),
+                    body TEXT NOT NULL, PRIMARY KEY(user_key,case_id))''')
+                db.execute('''CREATE TABLE IF NOT EXISTS team_reading_stars(
+                    user_key TEXT NOT NULL, case_id INTEGER NOT NULL REFERENCES cases(id),
+                    PRIMARY KEY(user_key,case_id))''')
             self.ready_data = set()
 
     @contextmanager

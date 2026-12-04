@@ -79,6 +79,40 @@ def delete_page(entry, week):
             '<button class="button-danger">确认删除</button></form></section>')
 
 
+def history_page(db, year, keyword):
+    records = db.execute('SELECT * FROM personal_work_entries ORDER BY work_date DESC, id DESC').fetchall()
+    weeks = {}
+    years = set()
+    search = keyword.strip().casefold()
+    for record in records:
+        start, end = work_week(work_date(record['work_date']))
+        week_year = str(start.year)
+        years.add(week_year)
+        if year and year != week_year:
+            continue
+        if search and not any(search in record[field].casefold() for field in ('title', 'content')):
+            continue
+        weeks.setdefault((start, end), []).append(record)
+    options = ['<option value="">全部年份</option>']
+    for value in sorted(years, reverse=True):
+        options.append(f'<option value="{value}"{" selected" if value == year else ""}>{value}</option>')
+    groups = []
+    for (start, end), entries in weeks.items():
+        links = []
+        for record in entries:
+            title = escape(record['title'] or PERIODS[record['period']])
+            links.append(f'<article class="personal-entry"><h3>{title}</h3><p class="muted">{record["work_date"]}</p>'
+                         f'<p class="personal-entry-content">{escape(record["content"])}</p></article>')
+        href = '/personal-work?'+urlencode({'week': start.isoformat()})
+        groups.append(f'<details class="work-history-week"><summary>{start} 至 {end}（{len(entries)} 条）</summary>'
+                      f'<a href="{href}#work-records">打开这一周</a>'+''.join(links)+'</details>')
+    return ('<section><a href="/personal-work">返回个人工作</a>'
+            '<form class="research-filters" action="/personal-work/history" method="get">'
+            '<label>年份<select name="year">'+''.join(options)+'</select></label>'
+            f'<label>关键词<input name="q" type="search" value="{escape(keyword)}"></label><button>查找</button></form>'
+            +(''.join(groups) or '<p class="muted">没有符合条件的历史记录。</p>')+'</section>')
+
+
 def work_page(start, end, entries, entry=None, generate=False):
     week = start.isoformat()
     today = dt.date.today()
@@ -130,7 +164,8 @@ def work_page(start, end, entries, entry=None, generate=False):
      }
  });
  </script>''')
-    return f'''<div class="personal-work-grid">
+    return f'''<div class="project-toolbar"><a class="button button-secondary" href="/personal-work/history">历史记录</a></div>
+    <div class="personal-work-grid">
     <section id="work-entry"><h2>{heading}</h2><form class="personal-entry-form" action="/personal-work/save" method="post">
        <div class="personal-form-fields">
           <label>记录周期<select name="period">{options}</select></label>

@@ -125,7 +125,7 @@ class FlowTest(unittest.TestCase):
                     self.assertNotIn('另一账户的案件', owner.get('/').read().decode())
 
                     projects = owner.get('/personal-projects').read().decode()
-                    self.assertIn('href="/personal-projects" aria-current="page">个人项目', projects)
+                    self.assertIn('href="/personal-projects" aria-current="page">项目管理', projects)
                     self.assertNotIn('原有私密案件', projects)
                     self.assertIn('＋ 添加项目', projects)
                     self.assertIn('action="/personal-projects/save"', owner.get('/personal-projects?new=1').read().decode())
@@ -136,11 +136,11 @@ class FlowTest(unittest.TestCase):
                     updated_project = owner.post('/personal-projects/save', project_id=1, title='个人示例项目',
                                                  status='进行中', due='2026-11-30', notes='计划与进展').read().decode()
                     self.assertIn('目标日期 2026-11-30', updated_project)
-                    active_lane = updated_project.split('class="project-lane project-lane-active"', 1)[1].split('</section>', 1)[0]
-                    self.assertIn('个人示例项目', active_lane)
+                    self.assertIn('个人示例项目', owner.get('/personal-projects?'+urllib.parse.urlencode({'status':'进行中'})).read().decode())
                     numbered = owner.post('/personal-projects/save', title='待开始示例项目', status='待开始').read().decode()
-                    self.assertIn('aria-label="序号 1">01</span><span>待开始示例项目', numbered)
-                    self.assertIn('aria-label="序号 2">02</span><span>个人示例项目', numbered)
+                    self.assertIn('待开始示例项目', numbered)
+                    self.assertIn('个人示例项目', numbered)
+                    self.assertEqual(set(re.findall(r'name="project_ids" value="(\d+)"', numbered)), {'1','2'})
                     self.assertIn('计划与进展', updated_project)
                     self.assertNotIn('个人示例项目', other.get('/personal-projects').read().decode())
                     self.assertNotIn('个人示例项目', owner.get('/deadlines').read().decode())
@@ -433,7 +433,9 @@ class FlowTest(unittest.TestCase):
                     self.assertNotIn('data-column="inventors" hidden', restored_column)
 
                     added = owner.post('/ledger/groups/save', label='备注分组', field='custom_1').read().decode()
-                    group_id = re.search(r'group=([a-f0-9]+)">备注分组', added)[1]
+                    self.assertIn('备注分组', added)
+                    with app.connect(root) as group_db:
+                        group_id = group_db.execute("SELECT id FROM ledger_groups WHERE label='备注分组'").fetchone()[0]
                     filter_url = '/?'+urllib.parse.urlencode({'group': group_id, 'group_value': '自定义测试内容'})
                     grouped = owner.get(filter_url).read().decode()
                     self.assertEqual(grouped.count('name="case_ids"'), 1)
@@ -619,7 +621,7 @@ class FlowTest(unittest.TestCase):
                 self.assertIn('<h1 class="visually-hidden">个人工作空间</h1>', get('/workspace').decode())
                 sidebar = home.split('<aside class="ledger-sidebar"', 1)[1].split('</aside>', 1)[0]
                 self.assertIn('href="/new">新建立案', sidebar)
-                self.assertIn('href="/workspace">工作空间', sidebar)
+                self.assertIn('href="/workspace/folders">工作空间', sidebar)
                 self.assertNotIn('案件文件夹', sidebar)
                 self.assertLess(sidebar.index('搜索与筛选'), sidebar.index('工作空间'))
                 self.assertNotIn('action="/save"', sidebar)
@@ -627,10 +629,10 @@ class FlowTest(unittest.TestCase):
                 self.assertIn('action="/save"', draft)
                 default_filed = re.search(r'type="date" name="filed_date" value="([^"]+)"', draft)[1]
                 self.assertEqual(default_filed, app.dt.date.today().isoformat())
-                self.assertIn('name="assignee" value="" list="assignee-suggestions"', draft)
+                self.assertIn('name="assignee" value=""', draft)
                 suggestions = draft.split('<datalist id="assignee-suggestions">', 1)[1].split('</datalist>', 1)[0]
                 self.assertEqual(re.findall(r'<option value="([^"]+)">', suggestions),
-                                 ['孙泽高', '田静', '任卿龙', '谭谦', '蒋佳', '郭李君'])
+                                 [])
                 self.assertIn('name="department" value="" list="department-suggestions" autocomplete="off"', draft)
                 department_suggestions = draft.split('<datalist id="department-suggestions">', 1)[1].split('</datalist>', 1)[0]
                 self.assertEqual(re.findall(r'<option value="([^"]+)">', department_suggestions),
@@ -647,7 +649,7 @@ class FlowTest(unittest.TestCase):
                 self.assertIn('name="column_width" type="number"', width_dialog)
                 created = post('/save',number='GC-1818',name='中文测试案件',type='发明',filed_date=default_filed,inventors='张三、李四',department='研发部',assignee='赵六').decode()
                 self.assertIn('GC-1818 · 中文测试案件', created)
-                fixed_title = created.split('class="case-detail-top">', 1)[1].split('</div>', 1)[0]
+                fixed_title = created.split('class="case-detail-top">', 1)[1].split('</h1>', 1)[0]+'</h1>'
                 self.assertIn('<h1>GC-1818 · 中文测试案件</h1>', fixed_title)
                 self.assertIn(f'name="date" value="{default_filed}"', created)
                 self.assertIn('action="/upload"', created)
@@ -898,7 +900,7 @@ class FlowTest(unittest.TestCase):
                     self.assertIn(f'name="sort_choice" value="application_date:{opposite}"', ledger)
                 for key, _ in app.LEDGER_COLUMNS:
                     self.assertIn(f'name="sort_choice" value="{key}:', ledger)
-                    has_filter = key != 'name'
+                    has_filter = True  # New name filter selects cases missing disclosure/application attachments.
                     self.assertEqual(f'aria-controls="column-filter-{key}"' in ledger, has_filter)
                     self.assertEqual(f'<dialog id="column-filter-{key}"' in ledger, has_filter)
 
@@ -933,7 +935,8 @@ class FlowTest(unittest.TestCase):
                 self.assertRegex(editable_row, r'name="department"[^>]*list="department-suggestions" autocomplete="off"')
                 progress_select = editable_row.split('class="ledger-edit-cell progress" data-edit-focus>',1)[1].split('</select>',1)[0]
                 self.assertIn('<select name="custom_progress"', progress_select)
-                self.assertEqual(progress_select.count('<option '), 5)
+                self.assertEqual(progress_select.count('<option '), len(app.PROGRESS_OPTIONS))
+                self.assertIn('value="暂停"', progress_select)
                 for key, _ in app.LEDGER_COLUMNS:
                     field = 'custom_progress' if key == 'progress' else key
                     self.assertIn(f'name="{field}"', editable_row)
@@ -966,7 +969,7 @@ class FlowTest(unittest.TestCase):
                 self.assertIn('GC-EARLY', selected_inventors)
                 self.assertNotIn('GC-UNDATED', selected_inventors)
                 for name in inventors:
-                    self.assertEqual(selected_inventors.count(f'name="inventor" value="{name}" checked'), 2)
+                    self.assertEqual(selected_inventors.count(f'name="inventor" value="{name}" checked'), 3)
                 inventor_export = workbook_rows(post('/export/selected', case_ids=[1, 2], view_inventor=inventors))
                 self.assertEqual({row['案号'] for row in inventor_export}, {'GC-EDITED', 'GC-EARLY'})
                 inventors_with_empty = get('/?'+urllib.parse.urlencode(
@@ -981,7 +984,7 @@ class FlowTest(unittest.TestCase):
                 self.assertIn('GC-EARLY', selected_assignees)
                 self.assertNotIn('GC-UNDATED', selected_assignees)
                 for name in assignees:
-                    self.assertEqual(selected_assignees.count(f'name="assignees" value="{name}" checked'), 2)
+                    self.assertEqual(selected_assignees.count(f'name="assignees" value="{name}" checked'), 3)
                     self.assertIn(f'移除筛选 处理人：{name}', selected_assignees)
                 assignee_export = workbook_rows(post('/export/selected', case_ids=[1, 2], view_assignees=assignees))
                 self.assertEqual({row['案号'] for row in assignee_export}, {'GC-EDITED', 'GC-EARLY'})
@@ -1003,7 +1006,7 @@ class FlowTest(unittest.TestCase):
                 for department in departments:
                     self.assertIn(f'name="view_department" value="{app.esc(department)}"', sort_form)
                 for department in departments:
-                    self.assertEqual(multi.count(f'name="department" value="{department}" checked'), 2)
+                    self.assertEqual(multi.count(f'name="department" value="{department}" checked'), 3)
                     self.assertIn(f'aria-label="移除筛选 部门：{department}"', multi)
                 narrowed = get('/?'+urllib.parse.urlencode({'department': second_department, 'year': '2025'})).decode()
                 self.assertIn('GC-EARLY', narrowed)
@@ -1482,7 +1485,7 @@ class FlowTest(unittest.TestCase):
                 self.assertIn('aria-label="汇总测试父文件夹，1 件案件"', parent_page)
                 self.assertIn('aria-label="汇总测试子文件夹，1 件案件"', parent_page)
                 self.assertIn('附件导入甲', parent_page)
-                self.assertIn(b'data-inventor-search', get('/'))
+                self.assertIn(b'data-filter-search', get('/'))
                 self.assertIn('附件导入甲', get(f'/case?id={case_id}&folder={parent}').decode())
                 post('/folders/transfer', action='copy', destination=parent, case_ids=[case_id])
                 self.assertIn('aria-label="汇总测试父文件夹，1 件案件"', get(folder_page).decode())

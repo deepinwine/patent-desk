@@ -5,11 +5,17 @@ import app as legacy
 from team_store import MANAGERS
 
 READ_PATHS = frozenset(('/', '/workspace', '/manage', '/workspace/folder-counts', '/case', '/oa',
-    '/deadlines', '/trash', '/ledger-columns.js', '/workspace.css', '/team.css', '/preview', '/preview/page'))
+    '/deadlines', '/trash', '/ledger-columns.js', '/workspace.css', '/team.css', '/preview', '/preview/page',
+    '/workspace/folders', '/project-ui.js', '/reading.js', '/reading/figure'))
 PRIVATE_GET = frozenset(('/personal-work', '/personal-work/report', '/personal-work/delete',
-    '/personal-projects', '/personal-projects/file', '/personal-projects/delete'))
+    '/personal-projects', '/personal-projects/file', '/personal-projects/delete', '/personal-work/history',
+    '/personal-projects/timeline', '/personal-projects/reports', '/personal-projects/settings',
+    '/personal-projects/reports/export', '/personal-projects/entry-file',
+    '/patent-research', '/patent-research/file', '/patent-research/text', '/patent-research/delete'))
 PRIVATE_POST = frozenset(('/personal-work/save', '/personal-work/delete',
-    '/personal-projects/save', '/personal-projects/delete', '/personal-projects/upload'))
+    '/personal-projects/save', '/personal-projects/delete', '/personal-projects/upload',
+    '/personal-projects/action', '/personal-projects/entry', '/personal-projects/reports/generate', '/personal-projects/reports/save',
+    '/patent-research/save', '/patent-research/delete', '/patent-research/import', '/patent-research/export', '/patent-research/move'))
 ADMIN_PATHS = frozenset(('/backup', '/team/users', '/team/users/create', '/team/users/update',
     '/team/users/password', '/team/audit'))
 MANAGER_PATHS = frozenset(('/team/assign', '/ledger/import', '/ledger/import/preview',
@@ -17,7 +23,7 @@ MANAGER_PATHS = frozenset(('/team/assign', '/ledger/import', '/ledger/import/pre
     '/ledger/attachment-import/commit', '/ledger/groups', '/ledger/groups/save', '/ledger/groups/delete',
     '/ledger/columns', '/ledger/columns/create',
     '/folders/create', '/folders/rename', '/folders/delete', '/folders/organize', '/folders/create-child',
-    '/folders/reorder', '/demo'))
+    '/folders/reorder', '/demo', '/reading/initialize'))
 CASE_POST = frozenset(('/save', '/ledger/save', '/stage', '/disclosure/save', '/memo/save',
     '/comparison', '/upload', '/attachment/final', '/attachment/delete', '/deadline',
     '/case/delete', '/case/restore', '/folders/attachment/remove', '/folders/attachment/restore'))
@@ -40,6 +46,21 @@ def positive(value):
 def targets_for(service, path, fields):
     targets = []
     with legacy.connect(service.shared) as db:
+        if path == '/ledger/attachment-import/commit':
+            import json
+            batch = db.execute('SELECT entries FROM attachment_imports WHERE token=?', (fields.get('import_token',''),)).fetchone()
+            if batch:
+                targets += [('ledger', positive(entry[1])) for entry in json.loads(batch['entries'])]
+        if path == '/reading/save':
+            import re
+            targets += [('ledger', positive(key[5:])) for key in fields if re.fullmatch(r'case_\d+', key)]
+        if path == '/reading/initialize':
+            rows = db.execute("""SELECT c.id FROM cases c JOIN attachments a ON a.id=coalesce(
+                (SELECT attachment_id FROM final_application_files f WHERE f.case_id=c.id),
+                (SELECT id FROM attachments b WHERE b.case_id=c.id AND b.category='申请文件' ORDER BY b.id DESC LIMIT 1))
+                LEFT JOIN case_reading r ON r.case_id=c.id
+                WHERE c.deleted_at='' AND (r.case_id IS NULL OR r.extracted_at='') ORDER BY c.id LIMIT 20""").fetchall()
+            targets += [('ledger', row[0]) for row in rows]
         if path in CASE_POST or path in ('/case/delete', '/folders/remove/confirm'):
             if fields.get('id'):
                 targets.append(('ledger', positive(fields['id'])))
@@ -50,8 +71,8 @@ def targets_for(service, path, fields):
             targets.append(('ledger', row[0]))
             if fields.get('id'):
                 targets.append(('ledger', positive(fields['id'])))
-        if path in ('/attachment', '/attachment/delete', '/folders/attachment/remove'):
-            if path == '/attachment':
+        if path in ('/attachment', '/reading/full', '/attachment/delete', '/folders/attachment/remove'):
+            if path in ('/attachment', '/reading/full'):
                 row = db.execute('SELECT case_id FROM attachments WHERE id=?', (positive(fields.get('id')),)).fetchone()
             else:
                 row = db.execute('SELECT case_id FROM attachments WHERE stored=?', (fields.get('file', ''),)).fetchone()
@@ -84,6 +105,14 @@ def targets_for(service, path, fields):
 
 def authorize(service, user, path, method, fields):
     role = user['role']
+    if method == 'GET' and path.startswith('/patent-notes/'):
+        return []
+    if method == 'POST' and path in ('/reading/preference', '/reading/comment', '/reading/star'):
+        if path != '/reading/preference':
+            row = service.case('ledger', positive(fields.get('case_id')))
+            if not row or row['deleted_at']:
+                raise LookupError('案件不存在')
+        return []  # Personal annotations and preferences never edit the shared case.
     if method == 'GET' and path in ('/literature', '/literature/template', '/literature/pdf'):
         return []
     if method == 'POST' and path == '/literature/reading':
@@ -111,8 +140,8 @@ def authorize(service, user, path, method, fields):
         if role == 'reader':
             raise Denied('只读账号不能导出案件。')
         return []
-    allowed = ((method == 'POST' and path in CASE_POST | BATCH_POST | {'/toggle', '/oa/save', '/oa/case/save'})
-        or (method == 'GET' and path in {'/attachment', '/case/delete', '/attachment/delete',
+    allowed = ((method == 'POST' and path in CASE_POST | BATCH_POST | {'/toggle', '/oa/save', '/oa/case/save', '/reading/save'})
+        or (method == 'GET' and path in {'/attachment', '/reading/full', '/case/delete', '/attachment/delete',
             '/folders/attachment/remove', '/folders/remove/confirm', '/oa/case/edit', '/new', '/oa/new'}))
     if not allowed:
         raise Denied('此操作未开放。')

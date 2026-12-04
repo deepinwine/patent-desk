@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Patent Notes · 专利留痕库</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./ui.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="./">Patent Notes <span>专利留痕库</span></a>
+  <form id="search"><input id="query" type="search" aria-label="搜索留痕" placeholder="搜索文字、专利号、附件、评注"><button>搜索</button></form>
+  <span class="offline">● 本地离线</span>
+  <button id="backup" type="button" class="quiet">完整备份</button>
+</header>
+<!-- workbench -->
+<div class="layout">
+  <aside class="rail">
+    <div class="rail-head"><strong>资料库</strong><button id="toggle-nav" class="quiet" type="button" aria-label="收起或展开导航">↔</button></div>
+    <nav id="nav" aria-label="留痕导航"></nav>
+    <div id="categories"></div>
+  </aside>
+  <main>
+    <section id="capture" class="panel capture">
+      <details open id="capture-section">
+        <summary>新建留痕 <span>Ctrl + Enter 保存</span></summary>
+        <div id="quick"></div>
+      </details>
+    </section>
+    <section class="panel history">
+      <div class="panel-head">
+        <h1 id="view-title">全部留痕</h1><span id="count" class="count"></span>
+        <div class="modes" id="modes"></div>
+      </div>
+      <div class="filters"><label>开始 <input type="date" id="from"></label><label>结束 <input type="date" id="to"></label><button id="clear-filters" class="quiet" type="button">清除筛选</button></div>
+      <div id="records"></div>
+      <div id="pager"></div>
+    </section>
+  </main>
+  <aside class="preview panel" id="preview" aria-label="留痕详情" hidden></aside>
+</div>
+<dialog id="reader"></dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

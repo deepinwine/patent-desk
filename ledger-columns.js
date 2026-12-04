@@ -72,33 +72,37 @@
         } catch {}
         restoreSidebarScroll();
     });
-    new ResizeObserver(() => {
-        sidebarResizer.setAttribute('aria-valuenow', String(Math.round(sidebarElement.getBoundingClientRect().width)));
-    }).observe(sidebarElement);
-    let resizeDrag;
-    sidebarResizer.addEventListener('pointerdown', event => {
-        if (event.button !== 0) return;
-        resizeDrag = {id: event.pointerId, x: event.clientX, width: sidebarElement.getBoundingClientRect().width};
-        sidebarResizer.setPointerCapture(event.pointerId);
-        sidebarResizer.classList.add('is-dragging');
-        event.preventDefault();
-    });
-    sidebarResizer.addEventListener('pointermove', event => {
-        if (resizeDrag?.id === event.pointerId) resizeSidebar(resizeDrag.width + event.clientX - resizeDrag.x);
-    });
-    sidebarResizer.addEventListener('lostpointercapture', event => {
-        if (resizeDrag?.id !== event.pointerId) return;
-        rememberSidebarWidth(Math.round(sidebarElement.getBoundingClientRect().width));
-        sidebarResizer.classList.remove('is-dragging');
-        resizeDrag = undefined;
-    });
-    sidebarResizer.addEventListener('keydown', event => {
-        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-        event.preventDefault();
-        const offset = event.key === 'ArrowLeft' ? -12 : 12;
-        rememberSidebarWidth(resizeSidebar(sidebarElement.getBoundingClientRect().width + offset));
-    });
-    sidebarResizer.hidden = false;
+    function attachPanelResizer(handle, panel, resize, remember) {
+        const measuredWidth = () => Math.round(panel.getBoundingClientRect().width);
+        const observer = new ResizeObserver(() => handle.setAttribute('aria-valuenow', String(measuredWidth())));
+        observer.observe(panel);
+        let drag;
+        handle.addEventListener('pointerdown', event => {
+            if (event.button !== 0) return;
+            drag = {id: event.pointerId, x: event.clientX, width: measuredWidth()};
+            handle.setPointerCapture(event.pointerId);
+            handle.classList.add('is-dragging');
+            event.preventDefault();
+        });
+        handle.addEventListener('pointermove', event => {
+            if (drag?.id === event.pointerId) drag.lastWidth = resize(drag.width + event.clientX - drag.x);
+        });
+        handle.addEventListener('lostpointercapture', event => {
+            if (drag?.id !== event.pointerId) return;
+            if (drag.lastWidth !== undefined) remember(drag.lastWidth);
+            handle.classList.remove('is-dragging');
+            drag = undefined;
+        });
+        handle.addEventListener('keydown', event => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+            event.preventDefault();
+            const offset = event.key === 'ArrowLeft' ? -12 : 12;
+            remember(resize(measuredWidth() + offset));
+        });
+        handle.hidden = false;
+        return () => observer.disconnect();
+    }
+    attachPanelResizer(sidebarResizer, sidebarElement, resizeSidebar, rememberSidebarWidth);
 
     const folderRows = Array.from(sidebar.querySelectorAll('.folder-entry'));
     const foldersById = new Map(folderRows.map(row => [row.dataset.folder, row]));
@@ -375,17 +379,17 @@
         });
     }
 
-    function initializeInventorSearch(scope) {
-        for (const search of scope.querySelectorAll('[data-inventor-search]')) {
-            const picker = search.closest('.inventor-picker');
+    function initializeFilterSearch(scope) {
+        for (const search of scope.querySelectorAll('[data-filter-search]')) {
+            const picker = search.closest('.searchable-filter');
             const options = picker.querySelectorAll('fieldset label');
-            const empty = picker.querySelector('[data-inventor-empty]');
+            const empty = picker.querySelector('[data-filter-search-empty]');
             search.hidden = false;
             const update = () => {
                 const query = search.value.trim().normalize('NFKC').toLocaleLowerCase();
                 let matched = false;
                 for (const option of options) {
-                    const name = option.textContent.normalize('NFKC').toLocaleLowerCase();
+                    const name = (option.querySelector('.facet-value') || option).textContent.normalize('NFKC').toLocaleLowerCase();
                     const matches = name.includes(query);
                     matched ||= matches;
                     option.hidden = !matches;
@@ -456,6 +460,45 @@
 
     function initializeLedgerResults(results) {
         const table = results.querySelector('#ledger-table');
+        initializeDateFilters(results);
+        initializeFilterSearch(results);
+        const facetToggle = results.querySelector('#ledger-facet-toggle');
+        const facetKey = sidebarPreference + '.facets-collapsed';
+        const facetWidthKey = sidebarPreference + '.facets-width';
+        const disposeFacetResizer = attachPanelResizer(
+            results.querySelector('.ledger-facet-resizer'), results.querySelector('.ledger-facets'),
+            width => {
+                const max = Math.min(500, Math.floor(results.clientWidth * .48));
+                const size = Math.min(max, Math.max(190, Math.round(width)));
+                root.style.setProperty('--saved-ledger-facets-width', `${size}px`);
+                return size;
+            },
+            width => {
+                try { localStorage.setItem(facetWidthKey, String(width)); } catch {}
+            },
+        );
+        function reflectFacets(collapsed) {
+            root.classList.toggle('ledger-facets-collapsed', collapsed);
+            facetToggle.setAttribute('aria-expanded', String(!collapsed));
+            facetToggle.setAttribute('aria-label', collapsed ? '展开栏目统计' : '收起栏目统计');
+            facetToggle.textContent = collapsed ? '统计' : '收起';
+        }
+        reflectFacets(root.classList.contains('ledger-facets-collapsed'));
+        facetToggle.hidden = false;
+        facetToggle.addEventListener('click', () => {
+            const collapsed = !root.classList.contains('ledger-facets-collapsed');
+            reflectFacets(collapsed);
+            try { localStorage.setItem(facetKey, collapsed ? '1' : '0'); } catch {}
+        });
+        for (const facet of results.querySelectorAll('.ledger-facet')) {
+            const key = sidebarPreference + '.facet.' + facet.dataset.facet;
+            try { facet.open = localStorage.getItem(key) === '1'; } catch {}
+            facet.addEventListener('toggle', () => {
+                try { localStorage.setItem(key, facet.open ? '1' : '0'); } catch {}
+            });
+        }
+
+        if (!table) return disposeFacetResizer;
         const header = table.rows[0];
         const tools = results.querySelector('.column-tools');
         const announcement = tools.querySelector('[role="status"]');
@@ -463,9 +506,6 @@
         const movableHeaders = () => Array.from(header.cells).filter(cell => cell.hasAttribute('data-column'));
         const currentOrder = () => movableHeaders().map(cell => cell.dataset.column);
         const defaultOrder = currentOrder();
-
-        initializeDateFilters(results);
-        initializeInventorSearch(results);
 
         for (const button of header.querySelectorAll('.column-filter')) {
             const dialog = document.getElementById(button.getAttribute('aria-controls'));
@@ -746,11 +786,26 @@
         });
         pickObserver.observe(pickColumn);
         const lifetime = new AbortController();
+        const toolbarMenus = results.querySelectorAll('.ledger-toolbar-popup');
+        document.addEventListener('click', event => {
+            for (const menu of toolbarMenus) {
+                if (menu.open && !menu.contains(event.target)) menu.open = false;
+            }
+        }, {signal: lifetime.signal});
+        results.addEventListener('keydown', event => {
+            if (event.key !== 'Escape') return;
+            const menu = event.target.closest('.ledger-toolbar-popup[open]');
+            if (!menu) return;
+            menu.open = false;
+            menu.querySelector('summary').focus();
+        }, {signal: lifetime.signal});
 
         const selectAll = document.getElementById('select-all-cases');
         if (selectAll) {
             const checks = Array.from(table.querySelectorAll('.case-checkbox')).filter(check => !check.disabled);
             const counter = document.getElementById('selected-case-count');
+            const toolbar = counter.closest('.ledger-selection-toolbar');
+            const exportMenu = toolbar.querySelector('.ledger-export-popup');
             const actions = Array.from(document.getElementById('case-selection').elements).filter(element => element.tagName === 'BUTTON');
             function updateSelection() {
                 const selected = checks.filter(check => check.checked).length;
@@ -758,6 +813,8 @@
                 selectAll.indeterminate = selected > 0 && selected < checks.length;
                 for (const action of actions) action.disabled = selected === 0;
                 counter.textContent = `已选 ${selected} 件`;
+                toolbar.hidden = selected === 0;
+                if (!selected) exportMenu.open = false;
             }
             selectAll.addEventListener('change', () => {
                 for (const check of checks) check.checked = selectAll.checked;
@@ -771,12 +828,13 @@
         }
         return () => {
             pickObserver.disconnect();
+            disposeFacetResizer();
             lifetime.abort();
         };
     }
 
     initializeDateFilters(sidebar);
-    initializeInventorSearch(sidebar);
+    initializeFilterSearch(sidebar);
     let disposeResults = initializeLedgerResults(document.querySelector('.ledger-results'));
     document.documentElement.classList.remove('ledger-restoring-columns');
 })();

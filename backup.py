@@ -32,7 +32,9 @@ def build_backup(root):
                 or relative == 'shared/patents.sqlite3'
                 or (parts[0] == 'personal' and len(parts) == 3 and parts[2] == 'patents.sqlite3')
                 or (parts[0] == 'shared' and len(parts) == 3 and parts[1] == 'uploads')
-                or (parts[0] == 'personal' and len(parts) == 4 and parts[2] == 'uploads'))
+                or (parts[0] == 'personal' and len(parts) == 4 and parts[2] == 'uploads')
+                or (parts[0] == 'personal' and len(parts) == 4 and parts[2:] == ('patent-notes', 'notes.sqlite3'))
+                or (parts[0] == 'personal' and len(parts) == 5 and parts[2:4] == ('patent-notes', 'originals')))
             if not allowed:
                 continue
             if source.suffix == '.sqlite3':
